@@ -267,6 +267,7 @@ struct ca_device {
 extern ca_device_t *ca_devices[];
 
 bool set_ci_input_str(int ci, const char *val);
+void set_tuner_input(int ci, int aid);
 ca_device_t *alloc_ca_device();
 int ca_init(ca_device_t *d);
 void dvbca_init();
