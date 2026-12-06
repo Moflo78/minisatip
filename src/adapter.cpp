@@ -95,6 +95,7 @@ adapter *adapter_alloc() {
     ad->old_hiband = -1;
     ad->old_pol = -1;
     ad->dmx_source = -1;
+    ad->dmx_fn = -1;
     ad->master_source = -1;
     ad->diseqc_multi = opts.diseqc_multi;
 
@@ -688,6 +689,11 @@ int compare_slave_parameters(adapter *ad, transponder *tp) {
 }
 
 int source_enabled_for_adapter(adapter *ad, transponder *tp) {
+#ifndef DISABLE_DDCI
+    // Its parserBand carries the enigma PVR-CI CAM return.
+    if (ddci_tuner_reserved(ad))
+        return 0;
+#endif
     if (!absolute_switch)
         return 1;
     if (tp->sys.value_or(SYS_UNDEFINED) != SYS_DVBS &&
@@ -750,6 +756,14 @@ int get_free_adapter(transponder *tp) {
     dump_adapters();
 
     if (fe >= 0) {
+#ifndef DISABLE_DDCI
+        if (ad && ddci_tuner_reserved(ad)) {
+            LOG("adapter %d is reserved for the CI return of the enigma "
+                "loopback",
+                ad->id);
+            goto noadapter;
+        }
+#endif
         if (ad && delsys_match(ad, msys)) {
             match = 0;
             if (ad->sid_cnt == 0)

@@ -42,6 +42,7 @@
 #include "ca.h"
 #include "ddci.h"
 #include "dvb.h"
+#include "hw_descrambler.h"
 #include "minisatip.h"
 #include "socketworks.h"
 #include "stream.h"
@@ -73,6 +74,8 @@ std::unordered_map<int, Sddci_channel> channels;
 
 int ddci_id = -1;
 ddci_device_t *ddci_devices[MAX_ADAPTERS];
+// DVR<id> route per CI slot (-1: none); each id feeds one slot only.
+int ddci_slot_dvr[MAX_ENIGMA_CI_SLOTS] = {-1, -1};
 
 int ddci_process_cat(int filter, unsigned char *b, int len, void *opaque);
 
@@ -264,6 +267,16 @@ int ddci_loopback_owns_slot(int slot) {
 }
 
 // CI slot claimed by loopback id; -1 when it claims none.
+int ddci_tuner_reserved(const adapter *ad) {
+    if (!opts.enigma || !ad || ad->type == ADAPTER_CI || ad->pa != 0)
+        return 0;
+    for (const ddci_device_t *d : ddci_devices)
+        if (d && d->loopback && d->return_dmx >= 0 &&
+            d->return_dmx == adapter_demux(ad))
+            return 1;
+    return 0;
+}
+
 int ddci_loopback_slot_for(int id) {
     ddci_device_t *d = get_ddci(id);
     if (!opts.enigma || !d || !d->loopback || !d->slot_claimed.load())
@@ -286,13 +299,18 @@ static bool ddci_slot_live_held(int slot) {
 }
 
 // DVR DMX_SET_SOURCE base; enigma honors the same override file.
-static int ddci_dvr_source_offset(adapter *ad) {
+static int ddci_dvr_source_offset(adapter *ad, const ddci_device_t *d) {
     if (const char *env = getenv("DDCI_DVR_SOURCE"))
         return atoi(env);
+    // DVR interface: enigma's eDVBDemux::setSourcePVR(k), offset
+    // (default DMX_SOURCE_DVR0 = 16) plus the dvr id k.
+    bool dvr_mode = d && d->ci_route[0] == 'D';
     std::ifstream f("/proc/stb/frontend/dvr_source_offset");
     int off = 16;
     if (f >> off)
-        return off;
+        return dvr_mode ? off + d->dvr_id : off;
+    if (dvr_mode)
+        return 16 + d->dvr_id;
     // No published offset: the loopback pair feeds itself,
     // like the published one does for its dvr elsewhere.
     return ad ? ad->fn : 16;
@@ -482,6 +500,13 @@ SCA_op ddci;
 static void ddci_enigma_route_pvr(ddci_device_t *d);
 static void ddci_enigma_unpause_playpump(adapter *ad);
 static void ddci_enigma_prime_playpump(adapter *ad, ddci_device_t *d);
+static void ddci_enigma_pick_feed(adapter *ad, ddci_device_t *d);
+static void ddci_enigma_ca_pid(ddci_device_t *d, int pid, bool enable);
+static void ddci_enigma_ca_pid_close(ddci_device_t *d);
+static void ddci_enigma_set_pcr(adapter *ad, ddci_device_t *d);
+static void ddci_enigma_pcr_stop(ddci_device_t *d);
+static void ddci_enigma_reroute(adapter *ad, ddci_device_t *d);
+static bool ddci_enigma_dvr_mode(const ddci_device_t *d);
 #endif
 
 // Shared close stub: joining here runs under ad->mutex, so a
@@ -492,6 +517,9 @@ int ddci_close_adapter(adapter *ad) {
     ddci_device_t *d = ddci_devices[ad->id];
     if (d && d->loopback) {
         ddci_push_stop(d);
+#ifndef DISABLE_LINUXDVB
+        ddci_enigma_ca_pid_close(d);
+#endif
         d->slot_claimed.store(false);
     }
     return 0;
@@ -814,8 +842,10 @@ int ddci_process_pmt(adapter *ad, SPMT *pmt, int update) {
     // TAPs live on the DDCI adapter).
     update_pids(ddid);
 #ifndef DISABLE_LINUXDVB
-    if (d->loopback && !already_registered && d->channels == 1)
+    if (d->loopback && !already_registered && d->channels == 1) {
         ddci_enigma_unpause_playpump(get_adapter_nw(ddid));
+        ddci_enigma_reroute(get_adapter_nw(ddid), d);
+    }
 #endif
     rv = TABLES_RESULT_OK;
     // Dump unlocked: it locks each device itself, and holding D
@@ -1690,11 +1720,14 @@ void ddci_push_kick(adapter *ad, ddci_device_t *d) {
     if (!lock.owns_lock() || !ad->enabled)
         return;
 #ifndef DISABLE_LINUXDVB
-    ddci_enigma_route_pvr(d);
+    // DVR interface: rerouting restarts the driver's paced PVR-CI
+    // path, so a kick must not route again.
+    if (!ddci_enigma_dvr_mode(d))
+        ddci_enigma_route_pvr(d);
     ddci_enigma_unpause_playpump(ad);
 #endif
     ddci_push_start(d);
-    LOG("kicked push dvr%d fd:%d", ad->fn, ad->fe);
+    LOG("kicked push dvr%d fd:%d", d->push_dvr, ad->fe);
 }
 
 // Stops the push thread, shedding the backlog; safe to call twice.
@@ -1802,6 +1835,19 @@ size_t ddci_push_queue(ddci_device_t *d, uint8_t *psi, size_t psi_len,
             d->last_kick = now;
             ddci_push_kick(get_adapter_nw(d->id), d);
         }
+#ifndef DISABLE_LINUXDVB
+        // DVR interface: fed but nothing returns, so the CAM path is gone.
+        int64_t silent =
+            now - d->last_return.load(std::memory_order_relaxed);
+        if (ddci_enigma_dvr_mode(d) && d->channels > 0 &&
+            stall < DDCI_KICK_STALL_MS && silent > DDCI_RETURN_SILENT_MS &&
+            now - d->last_reroute > DDCI_REROUTE_MIN_MS) {
+            LOG("DDCI %d: CAM return silent for %jd ms, rebuilding the CI "
+                "path",
+                d->id, (intmax_t)silent);
+            ddci_enigma_reroute(get_adapter_nw(d->id), d);
+        }
+#endif
     }
     return queued;
 }
@@ -1975,6 +2021,10 @@ int ddci_set_pid(adapter *ad, int pid) {
         }
         // Enigma opens the read fd on the demux device: one shared
         // filter on the fd we read, first pid SET_PES, rest ADD_PID.
+        // Register with the CAM first (enigma2 order): PVR-CI drivers
+        // divert demux pid opens to the CI band only for known pids.
+        if (ddci_device_t *dd = get_ddci(ad->id))
+            ddci_enigma_ca_pid(dd, pid, true);
         int rc = dvb_demux_set_pid(ad, pid);
         LOGM("%s: loopback %d add pid %d -> %d", __FUNCTION__, ad->id, pid, rc);
         return rc;
@@ -1991,6 +2041,8 @@ int ddci_del_filters(adapter *ad, [[maybe_unused]] int fd, int pid) {
         std::lock_guard<SMutex> lock(ad->mutex);
         // Shared read fd: REMOVE_PID, STOP when the last pid leaves.
         int rc = dvb_demux_del_filters(ad, ad->dvr, pid);
+        if (ddci_device_t *dd = get_ddci(ad->id))
+            ddci_enigma_ca_pid(dd, pid, false);
         LOGM("%s: loopback %d del pid %d -> %d", __FUNCTION__, ad->id, pid, rc);
         return rc;
     }
@@ -2020,6 +2072,8 @@ int ddci_read_sec_data(sockets *s) {
         return 0;
     }
     ddci_device_t *d = get_ddci(s->sid);
+    if (d && ad->rlen > 0)
+        d->last_return.store(getTick(), std::memory_order_relaxed);
     b = ad->buf;
     size_t left = 0;
     // Re-check under A->D: a tune or shed may have invalidated this
@@ -2090,9 +2144,11 @@ static int ddci_open_enigma(adapter *ad, ddci_device_t *d) {
     char buf[100];
     // One published feed base (DVR0) for every loopback: drivers
     // drain a single playpump, so dual-CI is untested (surfcu-7).
-    int dvr_offset = ddci_dvr_source_offset(ad);
+    ddci_enigma_pick_feed(ad, d);
+    int dvr_offset = ddci_dvr_source_offset(ad, d);
     ad->dmx_source = dvr_offset;
-    snprintf(buf, sizeof(buf), "/dev/dvb/adapter%d/dvr%d", ad->pa, ad->fn);
+    snprintf(buf, sizeof(buf), "/dev/dvb/adapter%d/dvr%d", ad->pa,
+             d->push_dvr);
     // Nonblocking: a full playpump returns EAGAIN, retried in
     // the push loop below, so the join-first stop always lands.
     int write_fd = open(buf, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
@@ -2115,6 +2171,23 @@ static int ddci_open_enigma(adapter *ad, ddci_device_t *d) {
     else
         LOG("DVR buffer set to %d bytes", opts.dvr_buffer);
     dvb_set_demux_source(ad);
+    // DVR interface: the CAM output returns on the parserBand of the CI
+    // input band, and only the demux bound to that band delivers it.
+    if (d->return_dmx >= 0 && d->return_dmx != ad->fn) {
+        snprintf(buf, sizeof(buf), "/dev/dvb/adapter%d/demux%d", ad->pa,
+                 d->return_dmx);
+        int rfd = open(buf, O_RDWR | O_NONBLOCK);
+        if (rfd < 0) {
+            close(write_fd);
+            close(read_fd);
+            d->slot_claimed.store(false);
+            LOG_AND_RETURN(1, "could not open %s: %s", buf, strerror(errno));
+        }
+        ioctl(rfd, DMX_SET_BUFFER_SIZE, opts.dvr_buffer);
+        close(read_fd);
+        read_fd = rfd;
+        LOG("DDCI %d: reading the CAM return from %s", d->id, buf);
+    }
 
     // unique_lock: released before push_start below (CID 916032).
     std::unique_lock<SMutex> lock(d->mutex);
@@ -2150,12 +2223,16 @@ static int ddci_open_enigma(adapter *ad, ddci_device_t *d) {
     // declined retake must not steal the live tuner's route.
     if (d->slot_claimed.load()) {
         ddci_enigma_prime_playpump(ad, d);
+        // DVR interface: the driver only builds the CAM path when a
+        // PCR pid is known at routing time (see ddci_enigma_set_pcr).
+        ddci_enigma_set_pcr(ad, d);
         ddci_enigma_route_pvr(d);
         ddci_enigma_unpause_playpump(ad);
     }
     ad->enabled = 1;
-    LOG("opened enigma loopback %d push dvr%d fd:%d read fd:%d source:%d",
-        ad->id, ad->fn, ad->fe, ad->dvr, ad->dmx_source);
+    LOG("opened enigma loopback %d push dvr%d fd:%d read demux%d fd:%d "
+        "source:%d",
+        ad->id, d->push_dvr, ad->fe, ad->fn, ad->dvr, ad->dmx_source);
     // CID 916032: shed nests A->D, so D must not be held while
     // push_start takes A; the device is fully initialized above.
     lock.unlock();
@@ -2532,18 +2609,195 @@ static void ddci_enigma_route_pvr(ddci_device_t *d) {
         return;
     int slot = d->ci_slot;
     ddci_enigma_set_tsclk(d);
-    // Write-acceptance beats choices files: drivers take values
+    // DVR<k> boxes route only that value; PVR boxes accept writes
     // they do not list, and flow works even unrouted.
-    const char *input = "PVR";
+    const char *input = d->ci_route[0] ? d->ci_route : "PVR";
     if (!set_ci_input_str(slot, input)) {
+        bool pvr = !strcmp(input, "PVR");
         input = "DVR";
-        if (!set_ci_input_str(slot, input)) {
+        if (!pvr || !set_ci_input_str(slot, input)) {
             LOG("DDCI %d: CI slot %d keeps its input, no PVR/DVR route", d->id,
                 slot);
             return;
         }
     }
     LOG("DDCI %d: CI slot %d input routed to %s", d->id, slot, input);
+}
+
+// enigma2 feed choice: a slot assigned DVR<id> at startup routes it,
+// else PVR; GB Quad 4K Pro bypasses the CI on PVR.
+static void ddci_enigma_pick_feed(adapter *ad, ddci_device_t *d) {
+    d->push_dvr = ad->fn;
+    snprintf(d->ci_route, sizeof(d->ci_route), "PVR");
+    d->dvr_id = 0;
+    d->return_dmx = -1;
+    if (d->ci_slot < 0 || d->ci_slot >= MAX_ENIGMA_CI_SLOTS ||
+        ddci_slot_dvr[d->ci_slot] < 0)
+        return;
+    d->dvr_id = ddci_slot_dvr[d->ci_slot];
+    snprintf(d->ci_route, sizeof(d->ci_route), "DVR%d", d->dvr_id);
+    // dvb.ko opens the CAM path with ciInputBand = CI slot, and the CI
+    // return lands on that parserBand, i.e. demux<slot>.
+    d->return_dmx = d->ci_slot;
+    LOG("DDCI %d: CI slot %d uses the DVR interface: push dvr%d, input %s, "
+        "CAM return on demux%d",
+        d->id, d->ci_slot, d->push_dvr, d->ci_route, d->return_dmx);
+}
+
+
+// enigma2 layout of CA_SET_DESCR_DATA (descrambler.cpp): data is a
+// pointer, so the ioctl number differs from hw_descrambler.h's.
+struct ddci_ca_descr_data {
+    unsigned int index;
+    unsigned int parity;
+    unsigned int data_type; // 0 key, 1 iv
+    unsigned int length;
+    unsigned char *data;
+};
+#define DDCI_CA_SET_DESCR_DATA _IOW('o', 137, struct ddci_ca_descr_data)
+
+static void ddci_enigma_apply_key(ddci_device_t *d, int parity) {
+    if (d->ca_pid_fd < 0 || parity < 0 || parity > 1 || !d->has_key[parity])
+        return;
+    for (unsigned type = 0; type < 2; type++) {
+        ddci_ca_descr_data k{};
+        k.index = static_cast<unsigned>(d->ci_slot);
+        k.parity = static_cast<unsigned>(parity);
+        k.data_type = type;
+        k.length = 16;
+        k.data = d->key_iv[parity] + 16 * type;
+        int rc = ioctl(d->ca_pid_fd, DDCI_CA_SET_DESCR_DATA, &k);
+        LOG("DDCI %d: CA_SET_DESCR_DATA %s parity %d -> %d%s%s", d->id,
+            type ? "iv" : "key", parity, rc, rc ? " " : "",
+            rc ? strerror(errno) : "");
+    }
+}
+
+// ca<demux> of the loopback, opened once on first use.
+static bool ddci_enigma_ca_open(ddci_device_t *d) {
+    if (d->ca_pid_fd >= 0)
+        return true;
+    if (d->ca_pid_fd == -2)
+        return false;
+    adapter *ad = get_adapter_nw(d->id);
+    if (!ad)
+        return false;
+    char path[64];
+    snprintf(path, sizeof(path), "/dev/dvb/adapter%d/ca%d", ad->pa, ad->fn);
+    d->ca_pid_fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (d->ca_pid_fd < 0) {
+        LOG("DDCI %d: cannot open %s for CA_SET_PID: %s", d->id, path,
+            strerror(errno));
+        d->ca_pid_fd = -2; // do not retry per pid
+        return false;
+    }
+    LOG("DDCI %d: using %s for CI slot %d pid routing", d->id, path,
+        d->ci_slot);
+    ddci_enigma_apply_key(d, 0);
+    ddci_enigma_apply_key(d, 1);
+    return true;
+}
+
+static bool ddci_enigma_dvr_mode(const ddci_device_t *d) {
+    return opts.enigma && d && d->loopback && d->ci_route[0] == 'D' &&
+           d->ci_slot >= 0;
+}
+
+// Register a loopback pid on ca<demux> like enigma2's descrambler_set_pid;
+// index flags: 0x80 CI pid, 0x40 slot 1, 0x20 enable.
+static void ddci_enigma_ca_pid(ddci_device_t *d, int pid, bool enable) {
+    if (!ddci_enigma_dvr_mode(d) || pid < 0 || pid > 8191)
+        return;
+    // A->D order like shed; the CA thread's set_key takes D alone.
+    std::lock_guard<SMutex> lock(d->mutex);
+    if (d->ca_pid_fd < 0 && !enable)
+        return;
+    if (!ddci_enigma_ca_open(d))
+        return;
+    struct ca_pid p {};
+    p.pid = static_cast<unsigned>(pid);
+    p.index = 0x80 | (d->ci_slot ? 0x40 : 0) | (enable ? 0x20 : 0);
+    int rc = ioctl(d->ca_pid_fd, CA_SET_PID, &p);
+    LOG("DDCI %d: CA_SET_PID pid %d index 0x%02x -> %d%s%s", d->id, pid,
+        p.index, rc, rc ? " " : "", rc ? strerror(errno) : "");
+}
+
+static void ddci_enigma_ca_pid_close(ddci_device_t *d) {
+    if (d->ca_pid_fd >= 0)
+        close(d->ca_pid_fd);
+    d->ca_pid_fd = -1;
+    ddci_enigma_pcr_stop(d);
+}
+
+// GB dvb.ko builds the CAM path only with a PCR0 decoder pid known; real
+// PCR pacing stalls the playpump, so register a pid absent from the TS.
+#define DDCI_DUMMY_PCR_PID 0x1FF0
+static void ddci_enigma_set_pcr(adapter *ad, ddci_device_t *d) {
+    if (!ddci_enigma_dvr_mode(d) || d->pcr_fd >= 0 || d->return_dmx < 0)
+        return;
+    char path[64];
+    snprintf(path, sizeof(path), "/dev/dvb/adapter%d/demux%d", ad->pa,
+             d->return_dmx);
+    d->pcr_fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (d->pcr_fd < 0) {
+        LOG("DDCI %d: cannot open %s for the PCR feed: %s", d->id, path,
+            strerror(errno));
+        return;
+    }
+    dmx_pes_filter_params pes{};
+    pes.pid = DDCI_DUMMY_PCR_PID;
+    pes.input = DMX_IN_FRONTEND;
+    pes.output = DMX_OUT_DECODER;
+    pes.pes_type = DMX_PES_PCR;
+    pes.flags = DMX_IMMEDIATE_START;
+    int rc = ioctl(d->pcr_fd, DMX_SET_PES_FILTER, &pes);
+    LOG("DDCI %d: PCR feed pid 0x%04x on %s -> %d%s%s", d->id,
+        DDCI_DUMMY_PCR_PID, path, rc, rc ? " " : "", rc ? strerror(errno) : "");
+    if (rc) {
+        close(d->pcr_fd);
+        d->pcr_fd = -1;
+    }
+}
+
+// Rebuild the CAM path when the loopback leaves idle; writing DVR0 again
+// disconnects and reopens it (a tuner letter would feed a live tuner in).
+static void ddci_enigma_reroute(adapter *ad, ddci_device_t *d) {
+    if (!ad || !ddci_enigma_dvr_mode(d))
+        return;
+    int64_t now = getTick();
+    d->last_reroute = now;
+    d->last_return.store(now, std::memory_order_relaxed); // grace period
+    ddci_enigma_set_pcr(ad, d);
+    ddci_enigma_route_pvr(d);
+    for (int i = 0; i < MAX_PIDS; i++)
+        if (ad->pids[i].flags == PID_STATE_ACTIVE && ad->pids[i].fd == ad->dvr)
+            ddci_enigma_ca_pid(d, ad->pids[i].pid, true);
+}
+
+// Closes the PCR feed; D held or exclusive.
+static void ddci_enigma_pcr_stop(ddci_device_t *d) {
+    if (d->pcr_fd >= 0)
+        close(d->pcr_fd);
+    d->pcr_fd = -1;
+}
+
+void ddci_loopback_set_key(int id, int parity, const uint8_t *key_iv) {
+    ddci_device_t *d = get_ddci(id);
+    if (!ddci_enigma_dvr_mode(d) || parity < 0 || parity > 1 || !key_iv)
+        return;
+    std::lock_guard<SMutex> lock(d->mutex);
+    memcpy(d->key_iv[parity], key_iv, 32);
+    d->has_key[parity] = true;
+    if (ddci_enigma_ca_open(d))
+        ddci_enigma_apply_key(d, parity);
+}
+
+// ciN_input value the loopback owning this slot routes, "PVR" if none.
+static const char *ddci_slot_route(int slot) {
+    for (ddci_device_t *o : ddci_devices)
+        if (o && o->loopback && o->ci_slot == slot && o->ci_route[0])
+            return o->ci_route;
+    return "PVR";
 }
 
 // Unpause ci_playpump and suspend pacing on video0 without
@@ -2603,7 +2857,28 @@ static void ddci_enigma_prime_playpump(adapter *ad, ddci_device_t *d) {
     if (ad->fe >= 0)
         ioctl(ad->fe, 0, 0);
     if (restore_ci0)
-        set_ci_input_str(0, "PVR");
+        set_ci_input_str(0, ddci_slot_route(0));
+}
+
+// A run without the loopback leaves inputN = CI<slot> behind; the
+// tuner then reads the CAM output itself and fakes a working loopback.
+static void ddci_reset_stale_tuner_inputs(int ci_slot) {
+    char path[64], want[8];
+    snprintf(want, sizeof(want), "CI%d", ci_slot);
+    for (int n = 0; n <= 9; n++) {
+        snprintf(path, sizeof(path), "/proc/stb/tsmux/input%d", n);
+        if (access(path, W_OK))
+            continue;
+        std::string cur = ddci_read_file(path);
+        while (!cur.empty() && isspace(static_cast<unsigned char>(cur.back())))
+            cur.pop_back();
+        if (cur == want) {
+            LOG("DDCI: tsmux input%d still on %s from a previous run, "
+                "resetting",
+                n, want);
+            set_tuner_input(-1, n);
+        }
+    }
 }
 
 // First slot without an adapter that -e did not disable; -1 if none.
@@ -2620,11 +2895,62 @@ static bool ddci_fn_used(int fn) {
     for (int i = 0; i < MAX_ADAPTERS; i++) {
         adapter *o = a[static_cast<size_t>(i)];
         if (o && o->type && !is_adapter_disabled(i) && o->pa == 0 &&
-            o->fn == fn)
+            (o->fn == fn || adapter_demux(o) == fn))
             return true;
     }
     return false;
 }
+
+// Gives slot the first free DVR<id> its ciN_input_choices list; -1 if
+// none. Without any DVR choice the box uses PVR (-2).
+static int ddci_assign_dvr(int slot) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/stb/tsmux/ci%d_input_choices", slot);
+    std::string choices = ddci_read_file(path);
+    bool any = ddci_choices_has(choices, "DVR");
+    for (int k = 0; k < 4; k++) {
+        char word[8];
+        snprintf(word, sizeof(word), "DVR%d", k);
+        if (ddci_choices_has(choices, word))
+            any = true;
+        else if (!(k == 0 && ddci_choices_has(choices, "DVR")))
+            continue;
+        if (std::ranges::find(ddci_slot_dvr, k) != std::end(ddci_slot_dvr))
+            continue;
+        ddci_slot_dvr[slot] = k;
+        return k;
+    }
+    return any ? -1 : -2;
+}
+
+// DVR interface: the CAM return of slot s lands on parserBand s, which
+// demux s reads, so move the tuner on demux s to a demux without frontend.
+static void ddci_free_return_band(int slot) {
+    for (adapter *t : a) {
+        if (!t || t->type != ADAPTER_DVB || t->pa != 0 ||
+            adapter_demux(t) != slot)
+            continue;
+        for (int n = 0; n < 64; n++) {
+            char dmx[64], fe[64];
+            snprintf(dmx, sizeof(dmx), "/dev/dvb/adapter0/demux%d", n);
+            snprintf(fe, sizeof(fe), "/dev/dvb/adapter0/frontend%d", n);
+            if (n == slot || ddci_fn_used(n) || access(dmx, R_OK) ||
+                !access(fe, F_OK))
+                continue;
+            t->dmx_fn = n;
+            LOG("adapter %d: tuner %d now uses demux%d, demux%d carries the "
+                "CI%d return",
+                t->id, t->fn, n, slot, slot);
+            break;
+        }
+        if (adapter_demux(t) == slot)
+            LOG("adapter %d: no free demux, tuner %d stays reserved for the "
+                "CI%d return",
+                t->id, t->fn, slot);
+    }
+}
+#else
+void ddci_loopback_set_key(int, int, const uint8_t *) {}
 #endif
 
 static void ddci_register_adapter(int id, int pa, int fn) {
@@ -2656,6 +2982,14 @@ static bool ddci_add_one_enigma_loopback(int ci_slot) {
     snprintf(buf, sizeof(buf), "/dev/ci%d", ci_slot);
     if (ddci_loopback_owns_slot(ci_slot) || access(buf, R_OK | W_OK))
         return false;
+    // DVR boxes: a slot without a free DVR<id> would bypass its CAM, so
+    // leave it to the tuners (one direct CI service, no MTD).
+    if (ddci_slot_dvr[ci_slot] < 0 && ddci_assign_dvr(ci_slot) == -1) {
+        LOG("CI slot %d: no free DVR route for the enigma loopback, the slot "
+            "stays a direct tuner CI (no MTD)",
+            ci_slot);
+        return false;
+    }
 
     int id = ddci_pick_free_slot();
     if (id < 0) {
@@ -2688,6 +3022,9 @@ static bool ddci_add_one_enigma_loopback(int ci_slot) {
         dd->slot_claimed.store(true);
     }
     LOG("enigma loopback adapter %d on demux %d", id, fn);
+    ddci_reset_stale_tuner_inputs(ci_slot);
+    if (ddci_slot_dvr[ci_slot] >= 0)
+        ddci_free_return_band(ci_slot);
     return true;
 }
 

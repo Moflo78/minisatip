@@ -52,6 +52,8 @@ static_assert(DDCI_PUSH_RESERVE < DDCI_PUSH_BACKLOG_MAX, "reserve fits ring");
 // congestion latch is stuck, re-prime it via close/open.
 #define DDCI_KICK_STALL_MS 1000
 #define DDCI_KICK_MIN_MS 500
+#define DDCI_RETURN_SILENT_MS 3000 // fed but no CAM return: rebuild path
+#define DDCI_REROUTE_MIN_MS 10000
 // Mapping-table key: adapter in the high 16 bits, pid below.
 #define MAKE_KEY(ad, pid) (((ad) << 16) | (pid))
 
@@ -106,6 +108,16 @@ typedef struct ddci_device {
     int ci_slot;   // claimed /dev/ciN, -1 until bound
     std::atomic<bool> slot_claimed{false}; // reservation; close releases
     char tsclk_saved[16];     // prior ciN_tsclk; nonzero once raised
+    int push_dvr{-1};         // dvr index the loopback writes to
+    int dvr_id{0};            // enigma setSourcePVR id, "DVR<id>" route
+    int ca_pid_fd{-1};        // ca<demux> for CA_SET_PID, DVR interface
+    int pcr_fd{-1};           // dummy PCR0 feed for the PVR-CI route
+    int return_dmx{-1};       // demux carrying the CAM return, DVR mode
+    std::atomic<int64_t> last_return{0}; // last loopback read with data
+    int64_t last_reroute{0};  // last CAM path rebuild, DVR mode
+    bool has_key[2]{};        // CI+ key received per parity
+    uint8_t key_iv[2][32]{};  // last CI+ key + IV per parity
+    char ci_route[8]{};       // ciN_input value: "PVR" or "DVR<k>"
     SFIFO push_backlog;       // queued push bytes, oldest first
     uint64_t push_dropped{0}; // refused while full: CAM backpressure only
     std::atomic<uint64_t> shed_bytes{0}; // voluntary sheds: tune + stop
@@ -158,6 +170,11 @@ int ddci_is_loopback(int id);
 int ddci_loopback_owns_slot(int slot);
 // CI slot claimed by loopback id; -1 when it claims none.
 int ddci_loopback_slot_for(int id);
+// CI+ key (16 key + 16 IV) for loopback id, applied on ca<demux>.
+void ddci_loopback_set_key(int id, int parity, const uint8_t *key_iv);
+// Tuner whose parserBand carries an enigma PVR-CI CAM return: it must
+// not tune (its demux is the loopback's read side).
+int ddci_tuner_reserved(const adapter *ad);
 #ifndef DISABLE_LINUXDVB
 // Highest tsclk in a choices file; empty when none qualifies.
 std::string ddci_tsclk_pick(const std::string &choices);

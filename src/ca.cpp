@@ -2202,6 +2202,12 @@ static void check_new_key(ca_device_t *d, struct cc_ctrl_data *cc_data) {
     memcpy(d->key[slot], dec, 16);
     memcpy(d->iv[slot], dec + 16, 16);
     d->parity = slot;
+#ifndef DISABLE_DDCI
+    // PVR-CI drivers want the key on the playback ca device too
+    // (enigma2 descrambler_set_key), before routing the pids.
+    if (d->mode == ca_mode::ENIGMA_DDCI)
+        ddci_loopback_set_key(d->id, slot, dec);
+#endif
 
     send_cw_to_all_pmts(d, slot);
 
