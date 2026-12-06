@@ -4112,6 +4112,16 @@ void ca_cmd_watchdog(ca_device_t *d, int64_t now) {
     if (d->pending_tag) {
         LOG("CA %d: command %06X unanswered after %jd ms, resetting", d->id,
             d->pending_tag, now - d->pending_since);
+    } else if (d->state != CA_STATE_INITIALIZED && ca_mode_is_enigma(d->mode) &&
+               !d->rx_seen) {
+        // Nothing ever answered: likely an empty slot, so back off.
+        d->silent_retry_ms =
+            d->silent_retry_ms
+                ? std::min(d->silent_retry_ms * 2, CA_SILENT_RETRY_MAX_MS)
+                : CA_SILENT_RETRY_MIN_MS;
+        d->reconnect_next_try = now + d->silent_retry_ms;
+        LOG("CA %d: no module answers, next try in %d s", d->id,
+            d->silent_retry_ms / 1000);
     } else if (d->state != CA_STATE_INITIALIZED) {
         LOG("CA %d: initialization stalled after %jd ms, resetting", d->id,
             now - d->pending_since);
@@ -4132,6 +4142,10 @@ int ca_read_enigma(int socket, void *buf, int len, sockets *ss, int *rb) {
     *rb = 0;
     if (rl > 0) {
         *rb = rl;
+        if (ss->sid >= 0 && ss->sid < MAX_ADAPTERS && ca_devices[ss->sid]) {
+            ca_devices[ss->sid]->rx_seen = true;
+            ca_devices[ss->sid]->silent_retry_ms = 0;
+        }
         if (ss->events & ~POLLPRI) {
             ss->events |= POLLPRI;
         }
@@ -4166,6 +4180,7 @@ int ca_init_enigma(ca_device_t *d) {
         std::lock_guard<SMutex> lock(ca_dev_lock(d->id));
         d->sock = sk;
         d->pending_since = getTick();
+        d->rx_seen = false;
     }
     sockets_timeout(d->sock, 1000);
     sockets_setread(d->sock, (void *)ca_read_enigma);
