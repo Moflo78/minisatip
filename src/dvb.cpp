@@ -1255,7 +1255,8 @@ int setup_switch(adapter *ad, bool force) {
         }                                                                      \
     }
 
-int dvb_tune(int aid, transponder *tp) {
+// force_switch resends the switch commands even if the cached state matches.
+static int dvb_tune_frontend(int aid, transponder *tp, bool force_switch) {
     int64_t bclear, bpol;
     uint32_t iProp = 0;
     adapter *ad = get_adapter(aid);
@@ -1301,7 +1302,7 @@ int dvb_tune(int aid, transponder *tp) {
     case SYS_DVBS2:
 
         bpol = getTick();
-        freq = setup_switch(ad, false);
+        freq = setup_switch(ad, force_switch);
         if (freq < MIN_FRQ_DVBS || freq > MAX_FRQ_DVBS)
             LOG_AND_RETURN(-403, "Frequency %d is not within range ", freq)
 
@@ -1540,6 +1541,10 @@ int dvb_tune(int aid, transponder *tp) {
     ad->db_snr_map = get_db_snr_map(&ad->tp);
 
     return 0;
+}
+
+int dvb_tune(int aid, transponder *tp) {
+    return dvb_tune_frontend(aid, tp, false);
 }
 
 int dvb_set_pid(adapter *ad, int i_pid) {
@@ -2269,6 +2274,8 @@ int get_signal_new(adapter *ad, int *status, uint32_t *ber, uint16_t *strength,
 // *_multiplier
 
 constexpr int LOCK_RETRY_INITIAL_MS = 6000;
+// Single-cable LNBs may wake up after the first tune (dCSS ~2.4s).
+constexpr int LOCK_RETRY_SINGLE_CABLE_INITIAL_MS = 3000;
 constexpr int LOCK_RETRY_INTERVAL_MS = 2000;
 constexpr int LOCK_RETRY_MAX = 5;
 
@@ -2288,8 +2295,10 @@ bool dvb_lock_retry_due(adapter *ad, int64_t now) {
         return false;
     if (ad->lock_retries >= LOCK_RETRY_MAX)
         return false;
+    const int initial_delay =
+        single_cable ? LOCK_RETRY_SINGLE_CABLE_INITIAL_MS : LOCK_RETRY_INITIAL_MS;
     const int delay =
-        ad->lock_retries == 0 ? LOCK_RETRY_INITIAL_MS : LOCK_RETRY_INTERVAL_MS;
+        ad->lock_retries == 0 ? initial_delay : LOCK_RETRY_INTERVAL_MS;
     return now - ad->lock_retry_time >= delay;
 }
 
@@ -2311,9 +2320,13 @@ bool dvb_lock_retry_update(adapter *ad, int64_t now, bool status_valid) {
 void dvb_retry_lock(adapter *ad, bool status_valid) {
     if (!dvb_lock_retry_update(ad, getTick(), status_valid))
         return;
-    LOG("ad %d has no lock, resending the switch commands (retry %d)", ad->id,
-        ad->lock_retries);
-    setup_switch(ad, true);
+    const int retries = ad->lock_retries;
+    LOG("ad %d has no lock, resending the switch commands and retuning "
+        "(retry %d)",
+        ad->id, retries);
+    // A switch command alone leaves some demods without a fresh acquisition.
+    dvb_tune_frontend(ad->id, &ad->tp, true);
+    ad->lock_retries = retries; // the tune resets it; keep the cap
 }
 
 int dvb_get_signal(adapter *ad) {
