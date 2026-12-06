@@ -57,7 +57,8 @@
 
 #define DEFAULT_LOG LOG_ADAPTER
 
-const int DEFAULT_PIDS[] = {0, 1, 16, 18};
+// PSI read internally when the client does not ask for it (17: SDT names).
+const int DEFAULT_PIDS[] = {0, 1, 16, 17, 18};
 std::array<adapter *, MAX_ADAPTERS> a;
 int a_count;
 char disabled[MAX_ADAPTERS]; // disabled adapters
