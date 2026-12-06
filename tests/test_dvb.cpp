@@ -22,6 +22,7 @@
 #include "minisatip.h"
 #include "utils.h"
 #include "utils/testing.h"
+#include "utils/ticks.h"
 
 #include <cerrno>
 #include <cstdarg>
@@ -35,6 +36,7 @@ extern bool dvb_lock_retry_update(adapter *ad, int64_t now, bool status_valid);
 extern int dvb_get_signal(adapter *ad);
 extern int dvb_tune(int aid, transponder *tp);
 extern int setup_switch(adapter *ad, bool force);
+extern void dvb_retry_lock(adapter *ad, bool status_valid);
 
 static int lock_recovery_wakeup_calls;
 
@@ -186,6 +188,10 @@ int test_dvb_lock_recovery_eligibility() {
     ASSERT(!dvb_lock_retry_due(&ad, 6000),
            "conventional slaves never resend the switch");
     ad.tp.diseqc_param.switch_type = SWITCH_JESS;
+    ASSERT(!dvb_lock_retry_due(&ad, 2999),
+           "single-cable first retry waits for slow LNB wake-up");
+    ASSERT(dvb_lock_retry_due(&ad, 3000),
+           "single-cable first retry is due at the 3s boundary");
     ASSERT(dvb_lock_retry_due(&ad, 6000),
            "JESS slaves retry their slot-specific command");
     ad.tp.diseqc_param.switch_type = SWITCH_UNICABLE;
@@ -369,6 +375,91 @@ int test_dvb_lock_recovery_forced_switch_resend() {
            "lock recovery forces one switch resend");
     ASSERT(ad.old_pol == 1 && ad.old_hiband == 0 && ad.old_diseqc == 0,
            "forcing a resend keeps the cached switch state valid");
+    return 0;
+}
+
+static int retune_tune_calls;
+
+static int mock_ioctl_retune(int, unsigned long req, ...) {
+    va_list ap;
+    va_start(ap, req);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    if (req == FE_GET_EVENT) { // ends the stale-event drain loop
+        errno = EAGAIN;
+        return -1;
+    }
+    if (req != FE_SET_PROPERTY)
+        return 0;
+    auto *props = static_cast<struct dtv_properties *>(arg);
+    for (uint32_t i = 0; i < props->num; i++)
+        if (props->props[i].cmd == DTV_TUNE)
+            ++retune_tune_calls;
+    return 0;
+}
+
+// Lock recovery must resend the switch and re-issue DTV_TUNE (#919 follow-up).
+int test_dvb_lock_recovery_retunes_frontend() {
+    adapter ad = {};
+    ad.enabled = 1;
+    ad.id = 0;
+    ad.fe = 42;
+    ad.sid_cnt = 1;
+    ad.master_source = -1;
+    ad.old_pol = 1;
+    ad.old_hiband = 0;
+    ad.old_diseqc = 0;
+    ad.tp.sys = SYS_DVBS2;
+    ad.tp.freq = 11000000;
+    ad.tp.pol = 2;
+    ad.tp.diseqc = 1;
+    ad.tp.diseqc_param.lnb_low = 9750000;
+    ad.tp.diseqc_param.lnb_high = 10600000;
+    ad.tp.diseqc_param.lnb_switch = 11700000;
+    ad.wakeup = count_lock_recovery_wakeup;
+
+    adapter *saved_adapter = a[0];
+    auto saved_log = opts.log;
+    a[0] = &ad;
+    opts.log = 0;
+    _ioctl = mock_ioctl_retune;
+
+    // Conventional DiSEqC with an unchanged cached state.
+    ad.lock_retry_armed = true;
+    ad.lock_retries = 2;
+    ad.lock_retry_time = getTick() - 10000; // retry is overdue
+    lock_recovery_wakeup_calls = 0;
+    retune_tune_calls = 0;
+    dvb_retry_lock(&ad, true);
+    int diseqc_wakeups = lock_recovery_wakeup_calls;
+    int diseqc_tunes = retune_tune_calls;
+    int diseqc_retries = ad.lock_retries;
+    bool diseqc_armed = ad.lock_retry_armed;
+
+    // JESS user band.
+    ad.tp.diseqc_param.switch_type = SWITCH_JESS;
+    ad.tp.diseqc_param.ufreq = 1260;
+    ad.status = 0;
+    ad.lock_retries = 0;
+    ad.lock_retry_time = getTick() - 10000; // retry is overdue
+    lock_recovery_wakeup_calls = 0;
+    retune_tune_calls = 0;
+    dvb_retry_lock(&ad, true);
+    int jess_wakeups = lock_recovery_wakeup_calls;
+    int jess_tunes = retune_tune_calls;
+    int jess_retries = ad.lock_retries;
+
+    _ioctl = ioctl;
+    opts.log = saved_log;
+    a[0] = saved_adapter;
+
+    ASSERT(diseqc_wakeups == 1, "recovery forces the DiSEqC resend");
+    ASSERT(diseqc_tunes == 1, "recovery re-issues DTV_TUNE after DiSEqC");
+    ASSERT(diseqc_retries == 3, "the retune keeps the retry count");
+    ASSERT(diseqc_armed, "a successful retune keeps recovery armed");
+    ASSERT(jess_wakeups == 1, "recovery resends the JESS command once");
+    ASSERT(jess_tunes == 1, "recovery re-issues DTV_TUNE after JESS");
+    ASSERT(jess_retries == 1, "the JESS retune keeps the retry count");
     return 0;
 }
 
@@ -689,6 +780,8 @@ int main() {
               "test DVB lock recovery without signal metrics");
     TEST_FUNC(test_dvb_lock_recovery_forced_switch_resend(),
               "test DVB lock recovery forced switch resend");
+    TEST_FUNC(test_dvb_lock_recovery_retunes_frontend(),
+              "test DVB lock recovery retunes the frontend");
     TEST_FUNC(test_dvb_signal_v5_fallback(),
               "test DVB signal v5 preference with v3 fallback");
     TEST_FUNC(test_dvb_demux_shared_fd_pid_sequence(),
