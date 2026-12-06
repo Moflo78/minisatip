@@ -1657,6 +1657,61 @@ int test_ca_cmd_watchdog() {
     return 0;
 }
 
+// An enigma slot that never answers (no module) is reopened after a
+// growing pause; a module that answered keeps the immediate reset.
+int test_ca_silent_enigma_backoff() {
+    ca_device_t dev;
+    memset(&dev, 0, sizeof(dev));
+    ca_device_t *saved = ca_devices[65];
+    ca_devices[65] = &dev;
+    dev.enabled = 1;
+    dev.id = 65;
+    dev.state = CA_STATE_ACTIVE;
+    dev.mode = ca_mode::ENIGMA;
+    int sp[2];
+    ASSERT(pipe(sp) == 0, "pipe for close observation");
+    int id = sockets_add(sp[0], NULL, 65, TYPE_TCP, NULL, NULL, NULL);
+    ASSERT(id >= 0, "socket added");
+    sockets *ss = get_sockets(id);
+    ASSERT(ss, "socket found");
+    dev.sock = id;
+    const int64_t t0 = 1000000;
+    const int64_t now = t0 + CA_CMD_TIMEOUT_MS;
+
+    dev.pending_since = t0;
+    ca_cmd_watchdog(&dev, now);
+    ASSERT_EQUAL(ss->force_close, 1, "silent slot is still closed");
+    ASSERT_EQUAL(dev.reconnect_next_try, now + CA_SILENT_RETRY_MIN_MS,
+                 "first silent stall waits the minimum pause");
+    ss->force_close = 0;
+
+    dev.pending_since = t0;
+    ca_cmd_watchdog(&dev, now);
+    ASSERT_EQUAL(dev.reconnect_next_try, now + CA_SILENT_RETRY_MAX_MS,
+                 "second silent stall doubles the pause");
+    ss->force_close = 0;
+
+    dev.pending_since = t0;
+    ca_cmd_watchdog(&dev, now);
+    ASSERT_EQUAL(dev.reconnect_next_try, now + CA_SILENT_RETRY_MAX_MS,
+                 "the pause stays capped");
+    ss->force_close = 0;
+
+    // a module that answered: no pause, the poller retries at once
+    dev.rx_seen = true;
+    dev.silent_retry_ms = 0;
+    dev.reconnect_next_try = 0;
+    dev.pending_since = t0;
+    ca_cmd_watchdog(&dev, now);
+    ASSERT_EQUAL(ss->force_close, 1, "an answering module still resets");
+    ASSERT_EQUAL(dev.reconnect_next_try, 0, "no pause after an answer");
+
+    sockets_del(id); // closes sp[0]
+    close(sp[1]);
+    ca_devices[65] = saved;
+    return 0;
+}
+
 // TPDU reads: guards drop, EAGAIN stays up, EOF tears down.
 int test_ca_read_tpdu_outcomes() {
     int rb = -1;
@@ -3297,6 +3352,8 @@ int main() {
     TEST_FUNC(test_ca_keepalive_counts_failures(),
               "testing keepalive failure counting");
     TEST_FUNC(test_ca_cmd_watchdog(), "testing command watchdog");
+    TEST_FUNC(test_ca_silent_enigma_backoff(),
+              "testing the pause before reopening a silent enigma slot");
     TEST_FUNC(test_ci_cert_verify_cb(), "testing the CI+ certificate callback");
     TEST_FUNC(test_ca_large_capmt(), "testing a CAPMT over 4 KB");
     TEST_FUNC(test_ca_read_tpdu_outcomes(), "testing TPDU read outcomes");
