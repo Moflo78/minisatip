@@ -111,6 +111,7 @@ typedef struct ddci_device {
     int push_dvr{-1};         // dvr index the loopback writes to
     int dvr_id{0};            // enigma setSourcePVR id, "DVR<id>" route
     int ca_pid_fd{-1};        // ca<demux> for CA_SET_PID, DVR interface
+    std::unordered_set<int> ca_pids; // pids registered with CA_SET_PID
     int pcr_fd{-1};           // dummy PCR0 feed for the PVR-CI route
     int return_dmx{-1};       // demux carrying the CAM return, DVR mode
     std::atomic<int64_t> last_return{0}; // last loopback read with data

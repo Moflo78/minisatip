@@ -503,6 +503,7 @@ static void ddci_enigma_prime_playpump(adapter *ad, ddci_device_t *d);
 static void ddci_enigma_pick_feed(adapter *ad, ddci_device_t *d);
 static void ddci_enigma_ca_pid(ddci_device_t *d, int pid, bool enable);
 static void ddci_enigma_ca_pid_close(ddci_device_t *d);
+static void ddci_enigma_release(ddci_device_t *d);
 static void ddci_enigma_set_pcr(adapter *ad, ddci_device_t *d);
 static void ddci_enigma_pcr_stop(ddci_device_t *d);
 static void ddci_enigma_reroute(adapter *ad, ddci_device_t *d);
@@ -518,7 +519,7 @@ int ddci_close_adapter(adapter *ad) {
     if (d && d->loopback) {
         ddci_push_stop(d);
 #ifndef DISABLE_LINUXDVB
-        ddci_enigma_ca_pid_close(d);
+        ddci_enigma_release(d);
 #endif
         d->slot_claimed.store(false);
     }
@@ -2720,6 +2721,10 @@ static void ddci_enigma_ca_pid(ddci_device_t *d, int pid, bool enable) {
     int rc = ioctl(d->ca_pid_fd, CA_SET_PID, &p);
     LOG("DDCI %d: CA_SET_PID pid %d index 0x%02x -> %d%s%s", d->id, pid,
         p.index, rc, rc ? " " : "", rc ? strerror(errno) : "");
+    if (enable && !rc)
+        d->ca_pids.insert(pid);
+    else if (!enable)
+        d->ca_pids.erase(pid);
 }
 
 static void ddci_enigma_ca_pid_close(ddci_device_t *d) {
@@ -2727,6 +2732,46 @@ static void ddci_enigma_ca_pid_close(ddci_device_t *d) {
         close(d->ca_pid_fd);
     d->ca_pid_fd = -1;
     ddci_enigma_pcr_stop(d);
+}
+
+// enigma2's finish source: NONE or PVR_NONE when listed, else tuner A.
+static const char *ddci_ci_finish_source(int slot) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/stb/tsmux/ci%d_input_choices", slot);
+    std::string choices = ddci_read_file(path);
+    if (ddci_choices_has(choices, "NONE"))
+        return "NONE";
+    if (ddci_choices_has(choices, "PVR_NONE"))
+        return "PVR_NONE";
+    return "A";
+}
+
+// Leave the CAM idle on close: unregister the pids, tear the PVR-CI path
+// down and restore the CI clock, so a restart finds a clean slot.
+static void ddci_enigma_release(ddci_device_t *d) {
+    if (!d)
+        return;
+    if (ddci_enigma_dvr_mode(d)) {
+        std::lock_guard<SMutex> lock(d->mutex);
+        std::vector<int> pids(d->ca_pids.begin(), d->ca_pids.end());
+        for (int pid : pids)
+            ddci_enigma_ca_pid(d, pid, false);
+        const char *fin = ddci_ci_finish_source(d->ci_slot);
+        set_ci_input_str(d->ci_slot, fin);
+        LOG("DDCI %d: released CI slot %d: %zu pids unregistered, input %s",
+            d->id, d->ci_slot, pids.size(), fin);
+    }
+    d->ca_pids.clear();
+    ddci_enigma_ca_pid_close(d);
+    if (d->tsclk_saved[0] && d->ci_slot >= 0) {
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/stb/tsmux/ci%d_tsclk", d->ci_slot);
+        std::ofstream out(path);
+        if (out << d->tsclk_saved)
+            LOG("DDCI %d: CI slot %d tsclk restored to %s", d->id, d->ci_slot,
+                d->tsclk_saved);
+        d->tsclk_saved[0] = 0;
+    }
 }
 
 // GB dvb.ko builds the CAM path only with a PCR0 decoder pid known; real
