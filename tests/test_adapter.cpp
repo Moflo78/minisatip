@@ -591,6 +591,26 @@ int test_compare_slave_parameters() {
     return 0;
 }
 
+// post_tune opens the default PSI pids, including the SDT for channel names.
+int test_post_tune_default_pids() {
+    adapter ad = {};
+    a[0] = &ad;
+    ad.enabled = 1;
+    ad.id = 0;
+    ad.type = ADAPTER_DVB;
+    ad.pat_filter = ad.sdt_filter = 0; // keep pmt_tune from adding filters
+
+    post_tune(&ad);
+    for (int pid : {0, 1, 16, 17, 18}) {
+        SPid *p = find_pid(0, pid);
+        ASSERT(p && p->flags != PID_STATE_DELETED,
+               "post_tune must add the default PSI pids, SDT 17 included");
+    }
+
+    a[0] = nullptr;
+    return 0;
+}
+
 // mark_pid_add is the only writer of adapter pids: reject anything outside
 // 0..8192 so client values never index the fixed-size pid tables.
 int test_mark_pid_add_bounds() {
@@ -749,6 +769,8 @@ int main() {
     TEST_FUNC(test_compare_slave_parameters(),
               "test compare_slave_parameters with std::optional");
     TEST_FUNC(test_mark_pid_add_bounds(), "test mark_pid_add pid bounds");
+    TEST_FUNC(test_post_tune_default_pids(),
+              "test post_tune adds the default PSI pids with the SDT");
     TEST_FUNC(test_next_pid_order_concurrent(),
               "test concurrent next_pid_order hands out unique orders");
     TEST_FUNC(test_get_adapter_ccerrs2(),
