@@ -1046,8 +1046,7 @@ void dvb_set_demux_source(adapter *ad) {
 #ifdef DMX_SET_SOURCE
     if (ad->dmx_source >= 0) {
         char buf[255];
-        int demux = ad->demux_index();
-        sprintf(buf, DEV_DEMUX, ad->pa, demux);
+        sprintf(buf, DEV_DEMUX, ad->pa, adapter_demux(ad));
         int dmx = open(buf, O_RDWR | O_NONBLOCK);
         if (dmx <= 0)
             LOG("DMX_SET_SOURCE: Failed opening %s", buf)
@@ -1075,7 +1074,7 @@ int dvb_demux_shared_pid_count(adapter *ad) {
 
 int dvb_open_device(adapter *ad) {
     char buf[100];
-    int demux = ad->demux_index();
+    int demux = adapter_demux(ad);
     int use_demux = opts.use_demux_device == USE_DEMUX ||
                     opts.use_demux_device == USE_PES_FILTERS_AND_DEMUX;
     dvb_probe_shared_frontends(ad, ad->id);
@@ -1757,7 +1756,7 @@ int dvb_set_pid(adapter *ad, int i_pid) {
     int64_t ctime = getTick();
 
     hw = ad->pa;
-    demux = ad->demux_index();
+    demux = adapter_demux(ad);
     if (i_pid > 8192)
         LOG_AND_RETURN(-1, "pid %d > 8192 for " DEV_DEMUX, i_pid, hw, demux);
 
@@ -2017,7 +2016,7 @@ int dvb_set_psi_filter(adapter *ad, int i_pid) {
     int64_t ctime = getTick();
 
     hw = ad->pa;
-    demux = ad->demux_index();
+    demux = adapter_demux(ad);
     if (i_pid > 8192)
         LOG_AND_RETURN(-1, "pid %d > 8192 for " DEV_DEMUX, i_pid, hw, demux);
 
