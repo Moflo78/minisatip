@@ -262,6 +262,10 @@ struct ca_device {
     int pending_tag;
     int pending_session;
     int64_t pending_since; // -1 disarms; else last send, or open
+
+    // enigma: no byte read since this open means no module answers
+    bool rx_seen;
+    int silent_retry_ms; // growing pause before reopening a silent slot
 };
 
 extern ca_device_t *ca_devices[];
@@ -298,6 +302,9 @@ char *get_ca_caids_string(int i, char *dest, int max_len);
 #define CA_MAX_POLL_FAILS 3
 // Command watchdog: reset the CAM when a command is unanswered for 15s.
 #define CA_CMD_TIMEOUT_MS 15000
+// A silent enigma slot (no module) is reopened after 30 s, then every 60 s.
+#define CA_SILENT_RETRY_MIN_MS 30000
+#define CA_SILENT_RETRY_MAX_MS 60000
 
 typedef int (*ca_reset_fn)(int fd);
 typedef int (*ca_slot_info_fn)(int fd, struct ca_slot_info *info);
