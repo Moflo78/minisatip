@@ -1959,7 +1959,13 @@ int process_pat(int filter, unsigned char *b, int len, void *opaque) {
             ad->transponder_id, ver);
     }
 
-    if (ad->pat_processed && ad->transponder_id != tid) {
+    // A DDCI's generated PAT follows its CAT owner's TSID: not a transponder
+    // change, so keep the running PMTs (a reset restarts the CAM's services).
+    if (ad->pat_processed && ad->transponder_id != tid &&
+        ad->type == ADAPTER_CI) {
+        LOG("PAT AD %d: generated PAT moved to TSID %d (old %d), version %d",
+            ad->id, tid, ad->transponder_id, ver);
+    } else if (ad->pat_processed && ad->transponder_id != tid) {
         LOG("PAT AD %d new transponder %d (old %d), version %d", ad->id, tid,
             ad->transponder_id, ad->pat_ver);
         clear_pmt_for_adapter(ad->id);

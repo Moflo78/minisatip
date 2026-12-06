@@ -661,6 +661,65 @@ int test_revived_cached_pmt_gets_its_filter() {
     return 0;
 }
 
+// A DDCI's generated PAT follows its CAT owner's TSID: the change must
+// keep the running PMT and its CA registration, not reset them.
+int test_ddci_pat_tsid_change_keeps_pmts() {
+    uint8_t priv[1] = {0};
+    uint8_t pat[64];
+    int sids[] = {SID_KEPT};
+    int pids[] = {PID_KEPT};
+
+    pmts.clear();
+    adapter ad = {};
+    a[0] = &ad;
+    ad.enabled = 1;
+    ad.id = 0;
+    ad.type = ADAPTER_CI;
+    // the generated PAT was already processed with the old owner's TSID
+    ad.pat_processed = 1;
+    ad.transponder_id = PAT_TSID;
+    ad.pat_ver = 1;
+
+    int ica = add_ca(&fake_ca_op);
+    ASSERT(ica >= 0, "could not register the fake CA");
+    ad.ca_mask = 1 << ica;
+    ad.pat_filter = add_filter(ad.id, 0, (void *)process_pat, &ad,
+                               FILTER_PERMANENT | FILTER_CRC);
+    ASSERT(ad.pat_filter >= 0, "could not add the PAT filter");
+
+    int kept = pmt_add(ad.id, SID_KEPT, PID_KEPT);
+    ASSERT(kept >= 0, "could not create the PMT");
+    pmt_add_caid(pmt_slot(kept), 0x4AFC, 0x03E8, priv, 0);
+    send_pmt_to_cas(&ad, pmt_slot(kept));
+    ASSERT(pmt_slot(kept)->ca_mask != 0, "PMT not registered with the CA");
+    pmt_slot(kept)->state = PMT_RUNNING;
+    ad.active_pmts = 1;
+    ad.active_pmt[0] = kept;
+    pmt_add_stream_pid(pmt_slot(kept), 1101, 2, false, true);
+    ASSERT(mark_pid_add(0, 0, PID_KEPT) == 0, "PMT pid should be added");
+    ASSERT(mark_pid_add(0, 0, 1101) == 0, "video pid should be added");
+
+    // owner handover: same program, new TSID and version
+    fake_ca_del_calls = 0;
+    int len = build_pat(pat, PAT_TSID + 1, 2, sids, pids, 1);
+    process_pat(ad.pat_filter, pat, len, &ad);
+
+    ASSERT_EQUAL(ad.transponder_id, PAT_TSID + 1, "new TSID should be taken");
+    ASSERT_EQUAL(fake_ca_del_calls, 0,
+                 "a DDCI TSID change must not remove the service from the CAM");
+    ASSERT(pmt_slot(kept) != NULL && pmt_slot(kept)->enabled,
+           "the PMT must survive the TSID change");
+    ASSERT(pmt_slot(kept)->ca_mask != 0,
+           "the PMT must keep its CA registration");
+
+    del_filter(ad.pat_filter);
+    del_ca(&fake_ca_op);
+    pmts.destroy_all();
+    filters.destroy_all();
+    a[0] = nullptr;
+    return 0;
+}
+
 // Two services sharing every ES pid (#1445): only the sibling whose
 // PMT pid is subscribed starts, else nothing decrypts (FTA).
 int test_pmt_starts_only_with_pmt_pid() {
@@ -3955,6 +4014,8 @@ int main() {
               "testing that PMTs missing from the PAT release their CA slot")
     TEST_FUNC(test_revived_cached_pmt_gets_its_filter(),
               "testing that a revived cached PMT is given its new filter")
+    TEST_FUNC(test_ddci_pat_tsid_change_keeps_pmts(),
+              "testing that a DDCI PAT TSID change keeps the running PMTs")
     TEST_FUNC(test_pmt_starts_only_with_pmt_pid(),
               "testing that the subscribed PMT pid selects the PMT")
     TEST_FUNC(test_retune_handover_same_loop(),
