@@ -115,6 +115,7 @@ struct struct_adapter {
     int new_gs;
     int status, status_cnt, fast_status;
     int dmx_source;
+    int dmx_fn; // demux/dvr index when it differs from fn, else -1
     int master_source;
     int is_fbc;
     uint8_t used[MAX_ADAPTERS];
@@ -265,6 +266,10 @@ inline adapter *get_adapter_slot(int aid) {
 inline adapter *get_adapter_nw(int aid) {
     adapter *ad = get_adapter_slot(aid);
     return ad && ad->enabled ? ad : nullptr;
+}
+// demux/dvr device index of a tuner: fn unless remapped
+inline int adapter_demux(const adapter *ad) {
+    return ad->dmx_fn >= 0 ? ad->dmx_fn : ad->fn;
 }
 
 #endif

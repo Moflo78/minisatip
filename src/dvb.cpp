@@ -861,7 +861,7 @@ void dvb_set_demux_source(adapter *ad) {
 #ifdef DMX_SET_SOURCE
     if (ad->dmx_source >= 0) {
         char buf[255];
-        sprintf(buf, DEV_DEMUX, ad->pa, ad->fn);
+        sprintf(buf, DEV_DEMUX, ad->pa, adapter_demux(ad));
         int dmx = open(buf, O_RDWR | O_NONBLOCK);
         if (dmx <= 0)
             LOG("DMX_SET_SOURCE: Failed opening %s", buf)
@@ -896,9 +896,9 @@ int dvb_open_device(adapter *ad) {
     sprintf(buf, DEV_FRONTEND, ad->pa, ad->fn);
     ad->fe = open(buf, O_RDWR | O_NONBLOCK);
     if (use_demux)
-        sprintf(buf, DEV_DEMUX, ad->pa, ad->fn);
+        sprintf(buf, DEV_DEMUX, ad->pa, adapter_demux(ad));
     else
-        sprintf(buf, DEV_DVR, ad->pa, ad->fn);
+        sprintf(buf, DEV_DVR, ad->pa, adapter_demux(ad));
 
     ad->dvr =
         open(buf, use_demux ? O_RDWR | O_NONBLOCK : O_RDONLY | O_NONBLOCK);
@@ -1554,7 +1554,7 @@ int dvb_set_pid(adapter *ad, int i_pid) {
     int64_t ctime = getTick();
 
     hw = ad->pa;
-    demux = ad->fn;
+    demux = adapter_demux(ad);
     if (i_pid > 8192)
         LOG_AND_RETURN(-1, "pid %d > 8192 for " DEV_DEMUX, i_pid, hw, demux);
 
@@ -1777,7 +1777,7 @@ int dvb_set_psi_filter(adapter *ad, int i_pid) {
     int64_t ctime = getTick();
 
     hw = ad->pa;
-    demux = ad->fn;
+    demux = adapter_demux(ad);
     if (i_pid > 8192)
         LOG_AND_RETURN(-1, "pid %d > 8192 for " DEV_DEMUX, i_pid, hw, demux);
 
