@@ -149,6 +149,7 @@ typedef struct ddci_channel {
 
 void find_ddci_adapter();
 void ddci_init();
+extern int ddci_id; // DDCI CA index, -1 until registered
 #ifndef DISABLE_LINUXDVB
 int ddci_pick_free_slot();
 #endif

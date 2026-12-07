@@ -262,6 +262,31 @@ int close_pmt_for_cas(adapter *ad, SPMT *pmt) {
     return 0;
 }
 
+#if !defined(DISABLE_DDCI) && !defined(DISABLE_DVBAPI)
+// OSCam (dvbapi) takes every CAID: skip it for a PMT that a
+// DDCI CAM took, those CAIDs belong to the CAM.
+static int dvbapi_yields_to_ddci(int i, int registered) {
+    return ddci_id >= 0 && i == dvbapi_ca && (registered & (1 << ddci_id));
+}
+
+// A CAM that took a PMT late (busy or initializing) releases
+// the OSCam registration made in the meantime.
+static void ddci_release_dvbapi(int i, adapter *ad, SPMT *pmt) {
+    int api = dvbapi_ca;
+    if (i != ddci_id || api < 0)
+        return;
+    int registered;
+    {
+        std::lock_guard<SMutex> lock(pmt->mutex);
+        registered = pmt->ca_registered_mask;
+    }
+    if (!(registered & (1 << api)))
+        return;
+    LOG("PMT %d taken by DDCI, releasing it from dvbapi", pmt->id);
+    close_pmt_for_ca(api, ad, pmt);
+}
+#endif
+
 int send_pmt_to_ca(int i, adapter *ad, SPMT *pmt) {
     int mask;
     int rv = 0, result = 0;
@@ -276,10 +301,14 @@ int send_pmt_to_ca(int i, adapter *ad, SPMT *pmt) {
         sent = pmt->ca_mask;
         registered = pmt->ca_registered_mask;
     }
+#if !defined(DISABLE_DDCI) && !defined(DISABLE_DVBAPI)
+    if (dvbapi_yields_to_ddci(i, registered))
+        return rv;
+#endif
     SCA_op *op = ca[i].op.load();
     if (ca[i].enabled && (ad->ca_mask & mask) && op->ca_add_pmt &&
         !(disabled & mask) && !(sent & mask)) {
-        int j, send = 0, no_caids;
+        int j, send = 0, no_caids, took = 0;
         {
             std::lock_guard<SMutex> lock(ca_mask_mutex);
             for (j = 0; j < ca[i].ad_info[ad->id].caids; j++)
@@ -308,7 +337,7 @@ int send_pmt_to_ca(int i, adapter *ad, SPMT *pmt) {
             result = op->ca_add_pmt(ad, pmt, update);
         }
 
-        std::lock_guard<SMutex> lock(pmt->mutex);
+        std::unique_lock<SMutex> lock(pmt->mutex);
         if ((pmt->disabled_ca_mask & mask) || (pmt->ca_mask & mask))
             return rv;
         // Skip a set made stale by a teardown that cleared masks
@@ -318,6 +347,7 @@ int send_pmt_to_ca(int i, adapter *ad, SPMT *pmt) {
         if (result == TABLES_RESULT_OK) {
             pmt->ca_mask |= mask;
             pmt->ca_registered_mask |= mask;
+            took = 1;
         } else if (result == TABLES_RESULT_ERROR_NORETRY) {
             pmt->disabled_ca_mask |= mask;
             // Re-send rejected after an update (CA no longer matches):
@@ -331,6 +361,14 @@ int send_pmt_to_ca(int i, adapter *ad, SPMT *pmt) {
              "ca_pmt_add returned %d, new ca_mask %d new disabled_ca_mask %d",
              pmt->id, i, send, update, result, pmt->ca_mask,
              pmt->disabled_ca_mask);
+        lock.unlock();
+#if !defined(DISABLE_DDCI) && !defined(DISABLE_DVBAPI)
+        // After unlock: close_pmt_for_ca() takes the PMT lock itself
+        if (took)
+            ddci_release_dvbapi(i, ad, pmt);
+#else
+        (void)took;
+#endif
     }
     return rv;
 }
