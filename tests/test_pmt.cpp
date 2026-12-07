@@ -20,6 +20,7 @@
 #include "ca.h"
 #include "ddci.h"
 #include "dvb.h"
+#include "dvbapi.h"
 #include "minisatip.h"
 #include "socketworks.h"
 #include "tables.h"
@@ -716,6 +717,87 @@ int test_ddci_pat_tsid_change_keeps_pmts() {
     del_ca(&fake_ca_op);
     pmts.destroy_all();
     filters.destroy_all();
+    a[0] = nullptr;
+    return 0;
+}
+
+// DDCI before OSCam: a PMT the CAM took is not sent to dvbapi,
+// and a late CAM take-over releases the dvbapi registration.
+static int cam_result;
+static int oscam_adds, oscam_dels;
+
+static int fake_cam_add_pmt(adapter *, SPMT *, int) { return cam_result; }
+static int fake_oscam_add_pmt(adapter *, SPMT *, int) {
+    oscam_adds++;
+    return TABLES_RESULT_OK;
+}
+static int fake_oscam_del_pmt(adapter *, SPMT *) {
+    oscam_dels++;
+    return TABLES_RESULT_OK;
+}
+
+static SCA_op fake_cam_op = {.ca_add_pid = NULL,
+                             .ca_del_pid = NULL,
+                             .ca_add_pmt = fake_cam_add_pmt,
+                             .ca_del_pmt = fake_ca_del_pmt,
+                             .ca_init_dev = fake_ca_init_dev,
+                             .ca_close_dev = fake_ca_close_dev,
+                             .ca_ts = NULL};
+static SCA_op fake_oscam_op = {.ca_add_pid = NULL,
+                               .ca_del_pid = NULL,
+                               .ca_add_pmt = fake_oscam_add_pmt,
+                               .ca_del_pmt = fake_oscam_del_pmt,
+                               .ca_init_dev = fake_ca_init_dev,
+                               .ca_close_dev = fake_ca_close_dev,
+                               .ca_ts = NULL};
+
+int test_ddci_pmt_not_sent_to_dvbapi() {
+    uint8_t priv[1] = {0};
+    pmts.clear();
+    adapter ad = {};
+    a[0] = &ad;
+    ad.enabled = 1;
+    ad.id = 0;
+
+    int saved_ddci = ddci_id, saved_api = dvbapi_ca;
+    int icam = add_ca(&fake_cam_op);
+    int iapi = add_ca(&fake_oscam_op);
+    ASSERT(icam >= 0 && iapi > icam, "could not register the fake CAs");
+    ddci_id = icam;
+    dvbapi_ca = iapi;
+    ad.ca_mask = (1 << icam) | (1 << iapi);
+
+    // the CAM takes the PMT: OSCam never sees it
+    cam_result = TABLES_RESULT_OK;
+    oscam_adds = oscam_dels = 0;
+    int p1 = pmt_add(ad.id, 101, 1001);
+    ASSERT(p1 >= 0, "could not create the first PMT");
+    pmt_add_caid(pmt_slot(p1), 0x4AFC, 0x03E8, priv, 0);
+    send_pmt_to_cas(&ad, pmt_slot(p1));
+    ASSERT_EQUAL(oscam_adds, 0, "a PMT the CAM took must not reach OSCam");
+    ASSERT(pmt_slot(p1)->ca_registered_mask & (1 << icam),
+           "the CAM should hold the PMT");
+
+    // the CAM is busy: OSCam gets it, then the CAM takes it over
+    cam_result = TABLES_RESULT_ERROR_RETRY;
+    int p2 = pmt_add(ad.id, 102, 1002);
+    ASSERT(p2 >= 0, "could not create the second PMT");
+    pmt_add_caid(pmt_slot(p2), 0x4AFC, 0x03E8, priv, 0);
+    send_pmt_to_cas(&ad, pmt_slot(p2));
+    ASSERT_EQUAL(oscam_adds, 1, "a PMT the CAM cannot take goes to OSCam");
+
+    cam_result = TABLES_RESULT_OK;
+    send_pmt_to_cas(&ad, pmt_slot(p2));
+    ASSERT_EQUAL(oscam_dels, 1, "a late CAM take-over must release OSCam");
+    ASSERT(!(pmt_slot(p2)->ca_registered_mask & (1 << iapi)),
+           "OSCam must not stay registered");
+    ASSERT_EQUAL(oscam_adds, 1, "OSCam must not get the PMT again");
+
+    del_ca(&fake_oscam_op);
+    del_ca(&fake_cam_op);
+    ddci_id = saved_ddci;
+    dvbapi_ca = saved_api;
+    pmts.destroy_all();
     a[0] = nullptr;
     return 0;
 }
@@ -4016,6 +4098,8 @@ int main() {
               "testing that a revived cached PMT is given its new filter")
     TEST_FUNC(test_ddci_pat_tsid_change_keeps_pmts(),
               "testing that a DDCI PAT TSID change keeps the running PMTs")
+    TEST_FUNC(test_ddci_pmt_not_sent_to_dvbapi(),
+              "testing that a PMT the DDCI CAM took skips OSCam")
     TEST_FUNC(test_pmt_starts_only_with_pmt_pid(),
               "testing that the subscribed PMT pid selects the PMT")
     TEST_FUNC(test_retune_handover_same_loop(),
