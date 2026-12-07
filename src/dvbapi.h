@@ -113,6 +113,7 @@ void dvbapi_pid_add(adapter *a, int pid, SPid *cp, int existing);
 void dvbapi_pid_del(adapter *a, int pid, SPid *cp);
 void register_dvbapi();
 void unregister_dvbapi();
+extern std::atomic<int> dvbapi_ca; // CA index while connected, else -1
 void dvbapi_descramble_watchdog(adapter *ad);
 void send_client_info(sockets *s);
 void set_algo(SKey *k, int algo, int mode);
