@@ -777,6 +777,16 @@ int test_ddci_pmt_not_sent_to_dvbapi() {
     ASSERT_EQUAL(oscam_adds, 0, "a PMT the CAM took must not reach OSCam");
     ASSERT(pmt_slot(p1)->ca_registered_mask & (1 << icam),
            "the CAM should hold the PMT");
+    // every CA settled, or update_pids() re-sends the PMT each pass
+    ASSERT_EQUAL(pmt_slot(p1)->ca_mask | pmt_slot(p1)->disabled_ca_mask,
+                 ad.ca_mask, "the skipped OSCam must be settled");
+
+    // the CAM lets go and refuses it now: OSCam is offered the PMT again
+    close_pmt_for_ca(icam, &ad, pmt_slot(p1));
+    cam_result = TABLES_RESULT_ERROR_NORETRY;
+    send_pmt_to_cas(&ad, pmt_slot(p1));
+    ASSERT_EQUAL(oscam_adds, 1, "a PMT the CAM released goes to OSCam");
+    oscam_adds = 0;
 
     // the CAM is busy: OSCam gets it, then the CAM takes it over
     cam_result = TABLES_RESULT_ERROR_RETRY;
@@ -792,6 +802,8 @@ int test_ddci_pmt_not_sent_to_dvbapi() {
     ASSERT(!(pmt_slot(p2)->ca_registered_mask & (1 << iapi)),
            "OSCam must not stay registered");
     ASSERT_EQUAL(oscam_adds, 1, "OSCam must not get the PMT again");
+    ASSERT_EQUAL(pmt_slot(p2)->ca_mask | pmt_slot(p2)->disabled_ca_mask,
+                 ad.ca_mask, "a late take-over must settle OSCam too");
 
     del_ca(&fake_oscam_op);
     del_ca(&fake_cam_op);

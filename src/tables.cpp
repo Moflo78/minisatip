@@ -244,6 +244,12 @@ void close_pmt_for_ca(int i, adapter *ad, SPMT *pmt) {
         if (!(pmt->ca_registered_mask & mask))
             return;
         tables_clear_pmt_ca_masks(pmt, mask, 0);
+#if !defined(DISABLE_DDCI) && !defined(DISABLE_DVBAPI)
+        // The CAM let go: offer the PMT to dvbapi again
+        int api = dvbapi_ca;
+        if (i == ddci_id && api >= 0)
+            pmt->disabled_ca_mask &= ~(1 << api);
+#endif
     }
 }
 
@@ -302,8 +308,12 @@ int send_pmt_to_ca(int i, adapter *ad, SPMT *pmt) {
         registered = pmt->ca_registered_mask;
     }
 #if !defined(DISABLE_DDCI) && !defined(DISABLE_DVBAPI)
-    if (dvbapi_yields_to_ddci(i, registered))
+    if (dvbapi_yields_to_ddci(i, registered)) {
+        // Settle dvbapi as disabled, or the PMT is re-sent every pass
+        std::lock_guard<SMutex> lock(pmt->mutex);
+        pmt->disabled_ca_mask |= mask;
         return rv;
+    }
 #endif
     SCA_op *op = ca[i].op.load();
     if (ca[i].enabled && (ad->ca_mask & mask) && op->ca_add_pmt &&
