@@ -1,0 +1,71 @@
+name: ARM release
+# Fork only: unit tests + static ARM build; gb-* tags become a GitHub release
+on:
+  push:
+    tags: [ 'gb-*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  arm:
+    if: ${{ github.repository_owner != 'catalinii' }}
+    runs-on: ubuntu-latest
+    container: catalinii/minisatip-build-image:latest
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: '0'
+
+    - name: Mark workspace as safe for git usage
+      run: git config --system --add safe.directory "$GITHUB_WORKSPACE"
+
+    - name: Version
+      id: ver
+      run: echo "version=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
+
+    - name: Unit tests (x64)
+      run: |
+        cmake -B build-test . -DBUILD_TESTING=ON -DDDCI=ON
+        (cd build-test && make -j"$(nproc)" && ctest --output-on-failure)
+
+    - name: Build ARM (static, GigaBlue)
+      run: |
+        cmake -B build-arm . -DCMAKE_CXX_COMPILER=arm-linux-gnueabihf-g++ \
+          -DCMAKE_FIND_ROOT_PATH=/usr/arm-linux-gnueabihf \
+          -DCMAKE_BUILD_TYPE=Release -DNETCVCLIENT=0 -DSTATIC=ON -DDDCI=ON \
+          -DDVBCA=ON -DDVBCSA=ON -DVERSION_STRING="${{ steps.ver.outputs.version }}"
+        grep -E "^(DDCI|DVBCA|DVBCSA):BOOL=ON" build-arm/CMakeCache.txt | wc -l | grep -qx 3
+        make -C build-arm -j"$(nproc)"
+        arm-linux-gnueabihf-strip build-arm/minisatip
+        file build-arm/minisatip
+
+    - name: Package
+      run: |
+        V="${{ steps.ver.outputs.version }}"
+        mkdir -p dist "pkg/minisatip-$V-arm"
+        cp build-arm/minisatip dist/minisatip-arm
+        cp build-arm/minisatip "pkg/minisatip-$V-arm/"
+        cp -r html "pkg/minisatip-$V-arm/"
+        tar -C pkg -czf "dist/minisatip-$V-arm.tar.gz" "minisatip-$V-arm"
+        cp tools/minisatip-update.sh dist/
+        (cd dist && sha256sum minisatip-arm "minisatip-$V-arm.tar.gz" \
+          minisatip-update.sh > sha256sums.txt && cat sha256sums.txt)
+
+    - name: Keep the build (manual runs)
+      uses: actions/upload-artifact@v7
+      with:
+        name: minisatip-arm
+        path: dist/*
+
+    - name: Attach to the release
+      if: ${{ startsWith(github.ref, 'refs/tags/gb-') }}
+      uses: svenstaro/upload-release-action@v2
+      with:
+        repo_token: ${{ secrets.GITHUB_TOKEN }}
+        file: dist/*
+        file_glob: true
+        tag: ${{ github.ref_name }}
+        overwrite: true
