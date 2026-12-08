@@ -1,0 +1,52 @@
+name: Docker image
+# Fork only: builds ghcr.io/<owner>/minisatip from the GigaBlue branch and gb-* tags
+on:
+  push:
+    branches: [ gb-quad4kpro-mtd ]
+    tags: [ 'gb-*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    if: ${{ github.repository_owner != 'catalinii' }}
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: '0'
+
+    - name: Version from git
+      id: ver
+      run: echo "version=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
+
+    - uses: docker/setup-buildx-action@v3
+
+    - uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - id: meta
+      uses: docker/metadata-action@v5
+      with:
+        images: ghcr.io/${{ github.repository_owner }}/minisatip
+        tags: |
+          type=ref,event=branch
+          type=ref,event=tag
+          type=sha,prefix=sha-
+
+    - uses: docker/build-push-action@v6
+      with:
+        context: .
+        platforms: linux/amd64
+        push: true
+        build-args: VERSION=${{ steps.ver.outputs.version }}
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
