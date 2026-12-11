@@ -2386,6 +2386,15 @@ int dvb_get_signal(adapter *ad) {
         ad->status = status;
     ad->ber = ber;
 
+    bool stalled = (ad->status > 0) && (ad->status & FE_HAS_LOCK) &&
+                   adapter_stalled(ad, getTick());
+    if (stalled != ad->stalled) {
+        LOG("adapter %d: %s", ad->id,
+            stalled ? "locked but no data, reporting no lock"
+                    : "data flows again");
+        ad->stalled = stalled;
+    }
+
     dvb_retry_lock(ad, status_valid);
     return 0;
 }
@@ -2397,6 +2406,35 @@ int dvb_close(adapter *ad) {
         close(ad->dmx);
     ad->dmx = -1;
     return 0;
+}
+
+// fbc_connect_choices ("0=A, 1=B") lists the demods that own a cable input.
+bool fbc_choices_has_root(const char *choices, int fn) {
+    char key[16];
+    snprintf(key, sizeof(key), "%d=", fn);
+    for (const char *p = choices; p && (p = strstr(p, key)); p++)
+        if (p == choices || p[-1] == ' ' || p[-1] == ',')
+            return true;
+    return false;
+}
+
+// Unlinks a root that is not a slave: an earlier run may have left it linked.
+static void fbc_unlink_root(adapter *ad) {
+    if (ad->master_source >= 0)
+        return; // dvb_open_device links slaves
+    char path[100], choices[128] = {0};
+    snprintf(path, sizeof(path), "/proc/stb/frontend/%d/fbc_connect_choices",
+             ad->fn);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return;
+    size_t n = fread(choices, 1, sizeof(choices) - 1, f);
+    fclose(f);
+    choices[n] = 0;
+    if (!fbc_choices_has_root(choices, ad->fn))
+        return;
+    set_proc_data(ad->fn, "fbc_link", 0);
+    set_proc_data(ad->fn, "fbc_connect", ad->fn);
 }
 
 void find_dvb_adapter() {
@@ -2470,6 +2508,8 @@ void find_dvb_adapter() {
                     if (!access(buf, W_OK))
                         ad->is_fbc = 1;
                 }
+                if (ad->is_fbc)
+                    fbc_unlink_root(ad);
 
                 na++;
                 a_count = na; // update adapter counter

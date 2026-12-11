@@ -361,6 +361,7 @@ typedef struct struct_adapter adapter;
 int dvb_demux_set_pid(adapter *a, int i_pid);
 int dvb_demux_del_filters(adapter *ad, int fd, int pid);
 void dvb_set_demux_source(adapter *ad);
+bool fbc_choices_has_root(const char *choices, int fn);
 #endif
 int detect_dvb_parameters(std::string_view s, transponder *tp);
 void copy_dvb_parameters(transponder *s, transponder *d);
