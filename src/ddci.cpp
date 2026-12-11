@@ -2968,14 +2968,30 @@ static int ddci_assign_dvr(int slot) {
     return any ? -1 : -2;
 }
 
+// Demuxes below the tsmux input count belong to inputs (A..J), even
+// without a frontend node.
+static int ddci_tsmux_inputs() {
+    int n = 0;
+    char path[64];
+    for (; n < 64; n++) {
+        snprintf(path, sizeof(path), "/proc/stb/tsmux/input%d", n);
+        if (access(path, F_OK))
+            break;
+    }
+    return n;
+}
+
 // DVR interface: the CAM return of slot s lands on parserBand s, which
 // demux s reads, so move the tuner on demux s to a demux without frontend.
 static void ddci_free_return_band(int slot) {
+    int first = ddci_tsmux_inputs();
     for (adapter *t : a) {
         if (!t || t->type != ADAPTER_DVB || t->pa != 0 ||
             adapter_demux(t) != slot)
             continue;
-        for (int n = 0; n < 64; n++) {
+        // Lowest one: the GB driver routes the CI return through the
+        // highest free demux below the DVR sources (demux17).
+        for (int n = first; n < 64; n++) {
             char dmx[64], fe[64];
             snprintf(dmx, sizeof(dmx), "/dev/dvb/adapter0/demux%d", n);
             snprintf(fe, sizeof(fe), "/dev/dvb/adapter0/frontend%d", n);
