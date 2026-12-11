@@ -181,6 +181,46 @@ int test_describe_adapter_large_plp_ds() {
     return 0;
 }
 
+// Locked without TS for 3 s counts as stalled, data or idle clears it
+int test_adapter_stalled() {
+    adapter ad = {};
+    ad.type = ADAPTER_DVB;
+    ad.sid_cnt = 1;
+    ASSERT(!adapter_stalled(&ad, 50000), "never tuned");
+    ad.tune_time = 10000;
+    ASSERT(!adapter_stalled(&ad, 12000), "within the grace time");
+    ASSERT(adapter_stalled(&ad, 13500), "no data 3.5 s after the tune");
+    ad.data_time = 13000;
+    ASSERT(!adapter_stalled(&ad, 13500), "data arrived");
+    ASSERT(adapter_stalled(&ad, 16500), "data stopped again");
+    ad.sid_cnt = 0;
+    ASSERT(!adapter_stalled(&ad, 16500), "no stream on the adapter");
+    ad.sid_cnt = 1;
+    ad.type = ADAPTER_CI;
+    ASSERT(!adapter_stalled(&ad, 16500), "CI adapters are not checked");
+    return 0;
+}
+
+// A stalled adapter reports lock 0 to the SAT>IP client
+int test_describe_adapter_stalled() {
+    adapter ad = {};
+    a[0] = &ad;
+    ad.enabled = 1;
+    char buf[500];
+    ad.tp.sys = static_cast<fe_delivery_system>(SYS_DVBS);
+    ad.tp.freq = 12187000;
+    ad.status = FE_HAS_LOCK;
+    ad.strength = 200;
+    ad.snr = 15;
+    describe_adapter(-1, 0, buf, sizeof(buf));
+    ASSERT(strstr(buf, "tuner=1,200,1,15,"), "locked adapter reports lock");
+    ad.stalled = true;
+    describe_adapter(-1, 0, buf, sizeof(buf));
+    ASSERT(strstr(buf, "tuner=1,200,0,15,"), "stalled adapter reports no lock");
+    a[0] = nullptr;
+    return 0;
+}
+
 // At most max_size bytes, and an empty name without an adapter.
 int test_get_adapter_name_bounded() {
     adapter ad = {};
@@ -750,6 +790,10 @@ int main() {
     TEST_FUNC(test_update_pids(), "test update_pids and sort_pids");
     TEST_FUNC(test_describe_adapter_large_plp_ds(),
               "test describe_adapter with ten-digit plp and ds");
+    TEST_FUNC(test_adapter_stalled(),
+              "test adapter_stalled after 3 s of lock without data");
+    TEST_FUNC(test_describe_adapter_stalled(),
+              "test a stalled adapter reports no lock");
     TEST_FUNC(test_set_absolute_src_bounds(),
               "test set_absolute_src adapter bounds");
     TEST_FUNC(test_get_adapter_name_bounded(),

@@ -755,11 +755,26 @@ int test_dvb_signal_multiplier_saturates() {
     return 0;
 }
 
+// Only a demod listed with its own input in fbc_connect_choices is a root
+int test_fbc_choices_has_root() {
+    const char *gb = "0=A, 1=B";
+    ASSERT(fbc_choices_has_root(gb, 0), "frontend 0 owns input A");
+    ASSERT(fbc_choices_has_root(gb, 1), "frontend 1 owns input B");
+    ASSERT(!fbc_choices_has_root(gb, 2), "frontend 2 has no input");
+    ASSERT(!fbc_choices_has_root("10=A, 11=B", 0), "10= is not 0=");
+    ASSERT(!fbc_choices_has_root("10=A, 11=B", 1), "11= is not 1=");
+    ASSERT(!fbc_choices_has_root("", 0), "empty choices");
+    ASSERT(!fbc_choices_has_root(nullptr, 0), "no choices");
+    return 0;
+}
+
 int main() {
     opts.log = 1;
     opts.debug = 255;
     strcpy(thread_info[thread_index].thread_name, "test_dvb");
 
+    TEST_FUNC(test_fbc_choices_has_root(),
+              "test fbc_choices_has_root finds only listed roots");
     TEST_FUNC(test_detect_dvb_parameters_pids_bounds(),
               "test detect_dvb_parameters drops out-of-range pids");
     TEST_FUNC(test_detect_dvb_parameters_numeric_bounds(),
