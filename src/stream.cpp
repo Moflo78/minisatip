@@ -1211,6 +1211,8 @@ int process_dmx(sockets *s) {
     int64_t ms_ago = s->rtime - ad->rtime;
     ad->rtime = s->rtime;
     ad->rlen = rlen;
+    if (rlen > 0)
+        ad->data_time = s->rtime;
     stime = getTickUs();
     if (ad->type != ADAPTER_CI)
         bandwidth_counters.dmx_bytes += rlen;
