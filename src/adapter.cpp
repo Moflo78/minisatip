@@ -1097,6 +1097,16 @@ static void set_play_error(int sid, const char *body) {
         ss->rtsp_error = body;
 }
 
+constexpr int ADAPTER_STALL_MS = 3000;
+
+// Locked without TS: the GigaBlue FBC driver can starve a demod this way.
+bool adapter_stalled(adapter *ad, int64_t now) {
+    if (!ad || ad->type != ADAPTER_DVB || ad->sid_cnt <= 0 || !ad->tune_time)
+        return false;
+    int64_t last = std::max(ad->tune_time, ad->data_time.load());
+    return now - last > ADAPTER_STALL_MS;
+}
+
 int tune(int aid, int sid) {
     adapter *ad = get_adapter(aid);
     int rv = 0, flush_data = 0;
@@ -1159,6 +1169,7 @@ int tune(int aid, int sid) {
     }
     if (flush_data) {
         ad->tune_time = getTick();
+        ad->stalled = false;
         set_socket_iteration(ad->sock, 0);
     }
     adapter_commit(ad);
@@ -1488,7 +1499,8 @@ char *describe_adapter(int sid, int aid, char *dad, size_t ld) {
             snr = ad->snr;
             if (snr > 15)
                 snr = snr >> 4;
-            status = (ad->status & FE_HAS_LOCK) > 0;
+            // a stalled demod reports no lock, so the client takes another
+            status = (ad->status & FE_HAS_LOCK) > 0 && !ad->stalled;
 
             if (strength > 255 || strength < 0)
                 strength = 1;
