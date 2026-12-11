@@ -192,6 +192,9 @@ struct struct_adapter {
     bool demux_pes_deferred = false;
     int is_t2mi;
     int64_t tune_time;
+    // last TS read from the DVR; stalled: locked, but no TS for a while
+    std::atomic<int64_t> data_time = 0;
+    std::atomic<bool> stalled = false;
     int lock_retries;        // switch resends in the current no-lock period
     int64_t lock_retry_time; // start of the current retry delay
     bool lock_retry_armed;
@@ -275,6 +278,7 @@ int spid_has_client_sid(SPid *p);
 int update_pids(int aid);
 void run_pending_update(adapter *ad);
 int tune(int aid, int sid);
+bool adapter_stalled(adapter *ad, int64_t now);
 void post_tune(adapter *ad);
 SPid *find_pid(int aid, int p);
 adapter *get_adapter1(int aid, const char *file, int line);
