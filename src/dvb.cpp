@@ -857,24 +857,26 @@ void set_proc_data(int frontend, const char *name, int val) {
     }
 }
 
-void dvb_set_demux_source(adapter *ad) {
-#ifdef DMX_SET_SOURCE
-    if (ad->dmx_source >= 0) {
-        char buf[255];
-        sprintf(buf, DEV_DEMUX, ad->pa, adapter_demux(ad));
-        int dmx = open(buf, O_RDWR | O_NONBLOCK);
-        if (dmx <= 0)
-            LOG("DMX_SET_SOURCE: Failed opening %s", buf)
-        else if (ioctl(dmx, DMX_SET_SOURCE, &ad->dmx_source)) {
-            LOG("DMX_SET_SOURCE failed for adapter %d - %d: %s", ad->id, errno,
-                strerror(errno));
-        } else
-            LOG("Set DMX_SET_SOURCE for adapter %d to %d", ad->id,
-                ad->dmx_source);
-        if (dmx >= 0)
-            close(dmx);
+int dvb_set_source_on_demux(int pa, int demux, int source) {
+    char buf[255];
+    sprintf(buf, DEV_DEMUX, pa, demux);
+    int dmx = open(buf, O_RDWR | O_NONBLOCK);
+    if (dmx < 0) {
+        LOG("DMX_SET_SOURCE: Failed opening %s", buf);
+        return -1;
     }
-#endif
+    int rc = ioctl(dmx, DMX_SET_SOURCE, &source);
+    if (rc)
+        LOG("DMX_SET_SOURCE %d failed on %s - %d: %s", source, buf, errno,
+            strerror(errno));
+    close(dmx);
+    return rc;
+}
+
+void dvb_set_demux_source(adapter *ad) {
+    if (ad->dmx_source >= 0 &&
+        !dvb_set_source_on_demux(ad->pa, adapter_demux(ad), ad->dmx_source))
+        LOG("Set DMX_SET_SOURCE for adapter %d to %d", ad->id, ad->dmx_source);
 }
 
 // Number of active pids currently using the shared demux fd. Used to decide
