@@ -2139,6 +2139,26 @@ ddci_device_t *ddci_alloc(int id) {
 }
 
 #ifndef DISABLE_LINUXDVB
+static bool ddci_fn_used(int fn);
+static int ddci_tsmux_inputs();
+
+// The GB driver routes the CI return through the first demux whose source
+// is the DVR, with that demux's playpump: claim a spare one, push to it.
+static int ddci_claim_dvr_route_demux(adapter *ad) {
+    for (int n = ad->fn - 1; n >= ddci_tsmux_inputs(); n--) {
+        char fe[64];
+        snprintf(fe, sizeof(fe), "/dev/dvb/adapter%d/frontend%d", ad->pa, n);
+        if (ddci_fn_used(n) || !access(fe, F_OK))
+            continue;
+        if (dvb_set_source_on_demux(ad->pa, n, ad->dmx_source))
+            continue;
+        LOG("DDCI: demux%d takes DVR source %d for the CI return route", n,
+            ad->dmx_source);
+        return n;
+    }
+    return -1;
+}
+
 // Loopback open: push to the paired dvr, read TS back from it.
 // Demux and dvr always share the index on both models.
 static int ddci_open_enigma(adapter *ad, ddci_device_t *d) {
@@ -2148,6 +2168,16 @@ static int ddci_open_enigma(adapter *ad, ddci_device_t *d) {
     ddci_enigma_pick_feed(ad, d);
     int dvr_offset = ddci_dvr_source_offset(ad, d);
     ad->dmx_source = dvr_offset;
+    if (d->return_dmx >= 0) {
+        int route = ddci_claim_dvr_route_demux(ad);
+        if (route >= 0)
+            d->push_dvr = route;
+        // Set up the return parserBand like enigma2 at boot (demux<slot>
+        // on FRONT<slot>); never set up, the routed band stays silent.
+        if (!dvb_set_source_on_demux(ad->pa, d->return_dmx, d->return_dmx))
+            LOG("DDCI %d: demux%d on FRONT%d sets up the CI return band",
+                d->id, d->return_dmx, d->return_dmx);
+    }
     snprintf(buf, sizeof(buf), "/dev/dvb/adapter%d/dvr%d", ad->pa,
              d->push_dvr);
     // Nonblocking: a full playpump returns EAGAIN, retried in
@@ -2640,9 +2670,9 @@ static void ddci_enigma_pick_feed(adapter *ad, ddci_device_t *d) {
     // dvb.ko opens the CAM path with ciInputBand = CI slot, and the CI
     // return lands on that parserBand, i.e. demux<slot>.
     d->return_dmx = d->ci_slot;
-    LOG("DDCI %d: CI slot %d uses the DVR interface: push dvr%d, input %s, "
-        "CAM return on demux%d",
-        d->id, d->ci_slot, d->push_dvr, d->ci_route, d->return_dmx);
+    LOG("DDCI %d: CI slot %d uses the DVR interface: input %s, CAM return on "
+        "demux%d",
+        d->id, d->ci_slot, d->ci_route, d->return_dmx);
 }
 
 
