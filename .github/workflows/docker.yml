@@ -1,8 +1,8 @@
 name: Docker image
-# Fork only: builds ghcr.io/<owner>/minisatip from the GigaBlue branch and gb-* tags
+# Fork only: builds ghcr.io/<owner>/minisatip from gb-* tags; :latest only
+# follows final tags, never -rc or -test ones
 on:
   push:
-    branches: [ gb-quad4kpro-mtd ]
     tags: [ 'gb-*' ]
   workflow_dispatch:
 
@@ -35,10 +35,12 @@ jobs:
       uses: docker/metadata-action@v5
       with:
         images: ghcr.io/${{ github.repository_owner }}/minisatip
+        flavor: latest=false
         tags: |
           type=ref,event=branch
           type=ref,event=tag
           type=sha,prefix=sha-
+          type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/gb-') && !contains(github.ref, '-rc') && !contains(github.ref, '-test') }}
 
     - uses: docker/build-push-action@v6
       with:
