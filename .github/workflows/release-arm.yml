@@ -69,3 +69,5 @@ jobs:
         file_glob: true
         tag: ${{ github.ref_name }}
         overwrite: true
+        # -rc/-test tags stay pre-releases, so releases/latest skips them
+        prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-test') }}
