@@ -24,6 +24,7 @@
 #include "minisatip.h"
 #include "socketworks.h"
 #include "utils/testing.h"
+#include "utils/ticks.h"
 #include <stdlib.h>
 #include <string.h>
 #include <string>
@@ -234,8 +235,35 @@ int test_incomplete_and_invalid_requests() {
     return 0;
 }
 
+// An HTTP request must not use up the announcement; repeats wait 15 min
+int test_ssdp_alive_repeats() {
+    opts.disc_host = (char *)"239.255.255.250";
+    opts.http_host = (char *)"127.0.0.1:8080";
+    opts.xml_path = "desc.xml";
+    opts.name_app = (char *)"minisatip";
+    getTick(); // getTick() starts at 0, so let it run before comparing
+    usleep(5000);
+    sockets http{}, udp{};
+    http.type = TYPE_HTTP;
+    http.sock = -1;
+    udp.type = TYPE_UDP;
+    udp.sock = -1;
+
+    ssdp_discovery(&http);
+    ASSERT_EQUAL(http.wtime, 0, "HTTP sockets do not announce");
+    ssdp_discovery(&udp);
+    ASSERT(udp.wtime > 0, "the first UDP timeout announces");
+    int64_t sent = udp.wtime;
+    udp.rtime = 0;
+    ssdp_discovery(&udp);
+    ASSERT_EQUAL(udp.wtime, sent, "no repeat before the interval");
+    ASSERT(udp.rtime > 0, "a skipped check rearms the socket timeout");
+    return 0;
+}
+
 int main() {
     TEST_FUNC(test_get_command_line_string(), "test get_command_line_string()");
+    TEST_FUNC(test_ssdp_alive_repeats(), "test SSDP alive announcements");
     TEST_FUNC(test_log_module_mask(), "test -l/-v module name to log bit");
     TEST_FUNC(test_version_var_eval(), "test $version$ expansion");
     TEST_FUNC(test_escape_json_string(), "test escape_json_string()");

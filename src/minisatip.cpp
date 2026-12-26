@@ -1773,14 +1773,22 @@ int ssdp_notify(sockets *s, int alive) {
     return 0;
 }
 
-int ssdp_discovery_sent = 0;
+// Re-announce at half the 1800 s max-age so clients keep the server listed
+constexpr int64_t SSDP_ALIVE_INTERVAL_MS = 900 * 1000;
+static bool ssdp_alive_sent = false;
+static int64_t ssdp_alive_tick = 0;
+
 int ssdp_discovery(sockets *s) {
-    // Send discovery once only
-    if (!ssdp_discovery_sent) {
-        ssdp_discovery_sent = 1;
-        return ssdp_notify(s, 1);
+    if (s->type != TYPE_UDP)
+        return 0; // only the SSDP socket can announce
+    int64_t now = getTick();
+    if (ssdp_alive_sent && now - ssdp_alive_tick < SSDP_ALIVE_INTERVAL_MS) {
+        s->rtime = now; // check again after the next socket timeout
+        return 0;
     }
-    return 0;
+    ssdp_alive_sent = true;
+    ssdp_alive_tick = now;
+    return ssdp_notify(s, 1);
 }
 
 int ssdp_byebye(sockets *s) { return ssdp_notify(s, 0); }
