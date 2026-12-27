@@ -176,6 +176,54 @@ void create_adapter(adapter *ad, int id) {
     a[static_cast<size_t>(id)] = ad;
 }
 
+extern int process_pat(int filter, unsigned char *b, int len, void *opaque);
+
+// One-service PAT section for the DDCI PAT check.
+static int ddci_test_pat(uint8_t *b, int tsid, int ver, int sid, int pid) {
+    uint8_t s[] = {0x00, 0xb0, 0x0d, (uint8_t)(tsid >> 8), (uint8_t)tsid,
+                   (uint8_t)(0xc1 | ((ver & 0x1f) << 1)), 0, 0,
+                   (uint8_t)(sid >> 8), (uint8_t)sid,
+                   (uint8_t)(0xe0 | (pid >> 8)), (uint8_t)pid, 0, 0, 0, 0};
+    memcpy(b, s, sizeof(s));
+    return static_cast<int>(sizeof(s));
+}
+
+// The DDCI adapter takes only the PAT minisatip generated: a replayed
+// tuner PAT (other version) must not add PMT filters for its sids.
+int test_ddci_drops_foreign_pat() {
+    adapter ad = {};
+    ddci_device_t d0 = {};
+    uint8_t pat[32];
+
+    create_adapter(&ad, 0);
+    ad.type = ADAPTER_CI;
+    memset(ddci_devices, 0, sizeof(ddci_devices));
+    d0.id = 0;
+    d0.enabled = 1;
+    d0.tid = 5700;
+    d0.ver = 3;
+    ddci_devices[0] = &d0;
+
+    process_pat(-1, pat, ddci_test_pat(pat, 5700, 19, 104, 104), &ad);
+    ASSERT(!ad.pat_processed, "a foreign PAT version must be dropped");
+    process_pat(-1, pat, ddci_test_pat(pat, 5701, 3, 104, 104), &ad);
+    ASSERT(!ad.pat_processed, "a foreign PAT TSID must be dropped");
+    int n = 0;
+    for (SFilter *f : filters)
+        n += f->adapter == 0 && f->pid == 104;
+    ASSERT_EQUAL(n, 0, "a dropped PAT must not add PMT filters");
+
+    process_pat(-1, pat, ddci_test_pat(pat, 5700, 3, 104, 104), &ad);
+    ASSERT(ad.pat_processed, "the generated PAT must be processed");
+    ASSERT_EQUAL(ad.transponder_id, 5700, "the generated TSID is taken");
+
+    filters.destroy_all();
+    pmts.destroy_all();
+    ddci_devices[0] = NULL;
+    a[0] = nullptr;
+    return 0;
+}
+
 int test_channels() {
     Sddci_channel *c1, *c2, *c3;
 
@@ -4484,6 +4532,8 @@ int main() {
               "testing single-owner DDCI CAT/TDT reservation and handover");
     TEST_FUNC(test_ddci_cat_tdt_single_owner_handover(true),
               "testing DDCI handover as PID slots become available");
+    TEST_FUNC(test_ddci_drops_foreign_pat(),
+              "testing the DDCI adapter drops a PAT it did not generate");
     pmts.destroy_all();
     filters.destroy_all();
     fflush(stdout);
