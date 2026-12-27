@@ -972,6 +972,13 @@ void set_pid_ts(unsigned char *b, int pid) {
     b[2] = static_cast<uint8_t>(pid & 0xFF);
 }
 
+// The CAM returns only the PAT built below; a GB re-route replayed tuner 0's
+// real PAT, whose sids then got PMT filters on the DDCI adapter.
+bool ddci_is_generated_pat(int id, int tid, int ver) {
+    ddci_device_t *d = get_ddci(id);
+    return !d || (d->tid == tid && d->ver == ver);
+}
+
 int ddci_create_pat(ddci_device_t *d, uint8_t *b) {
     int len = 0;
     int i;

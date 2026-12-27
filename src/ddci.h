@@ -174,6 +174,7 @@ size_t ddci_push_queue(ddci_device_t *d, uint8_t *psi, size_t psi_len,
                        struct iovec *io, int iop);
 // True when id is an enabled enigma loopback device.
 int ddci_is_loopback(int id);
+bool ddci_is_generated_pat(int id, int tid, int ver);
 // True when any enigma loopback claimed this CI slot.
 int ddci_loopback_owns_slot(int slot);
 // CI slot claimed by loopback id; -1 when it claims none.
