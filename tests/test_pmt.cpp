@@ -1264,6 +1264,62 @@ int test_ddci_pat_tsid_change_keeps_pmts() {
     return 0;
 }
 
+static int count_pmt_filters(int aid, int pid) {
+    int n = 0;
+    for (SFilter *f : filters)
+        if (f->adapter == aid && f->pid == pid &&
+            f->callback == (filter_function)process_pmt)
+            n++;
+    return n;
+}
+
+// PATs alternating between versions (seen on a DDCI) must not add a new
+// PMT filter per sid each time: the pool ran out and ECM filters failed.
+int test_alternating_pat_reuses_pmt_filters() {
+    uint8_t pat[64];
+    int sids[] = {SID_KEPT, SID_KEPT + 1};
+    int pids[] = {PID_KEPT, PID_KEPT + 1};
+
+    pmts.clear();
+    adapter ad = {};
+    a[0] = &ad;
+    ad.enabled = 1;
+    ad.id = 0;
+    ad.type = ADAPTER_CI;
+    ad.pat_filter = add_filter(ad.id, 0, (void *)process_pat, &ad,
+                               FILTER_PERMANENT | FILTER_CRC);
+    ASSERT(ad.pat_filter >= 0, "could not add the PAT filter");
+
+    for (int round = 0; round < 5; round++) {
+        int len = build_pat(pat, PAT_TSID, 19, sids, pids, 2);
+        process_pat(ad.pat_filter, pat, len, &ad);
+        len = build_pat(pat, PAT_TSID, 11, sids + 1, pids + 1, 1);
+        process_pat(ad.pat_filter, pat, len, &ad);
+    }
+    ASSERT_EQUAL(count_pmt_filters(ad.id, PID_KEPT), 1,
+                 "a returning PAT should reuse the sid's PMT filter");
+    ASSERT_EQUAL(count_pmt_filters(ad.id, PID_KEPT + 1), 1,
+                 "a sid in both PATs should keep one PMT filter");
+
+    // a PMT revived from the cache takes over the kept filter
+    int id = pmt_add(ad.id, SID_KEPT, PID_KEPT);
+    ASSERT(id >= 0, "could not create the PMT");
+    pmt_slot(id)->filter = -1;
+    int len = build_pat(pat, PAT_TSID, 19, sids, pids, 2);
+    process_pat(ad.pat_filter, pat, len, &ad);
+    ASSERT_EQUAL(count_pmt_filters(ad.id, PID_KEPT), 1,
+                 "the revived PMT should not get a second filter");
+    ASSERT(pmt_slot(id)->filter >= 0, "the PMT should get the kept filter");
+    SFilter *f = filters[static_cast<size_t>(pmt_slot(id)->filter)];
+    ASSERT(f->opaque == pmt_slot(id), "the kept filter should feed the PMT");
+
+    del_filter(ad.pat_filter);
+    pmts.destroy_all();
+    filters.destroy_all();
+    a[0] = nullptr;
+    return 0;
+}
+
 // DDCI before OSCam: a PMT the CAM took is not sent to dvbapi,
 // and a late CAM take-over releases the dvbapi registration.
 static int cam_result;
@@ -4668,6 +4724,8 @@ int main() {
     TEST_FUNC(test_current_and_next_psi(), "testing current and next PAT/PMT")
     TEST_FUNC(test_revived_cached_pmt_gets_its_filter(),
               "testing that a revived cached PMT is given its new filter")
+    TEST_FUNC(test_alternating_pat_reuses_pmt_filters(),
+              "test alternating PATs reuse PMT filters");
     TEST_FUNC(test_ddci_pat_tsid_change_keeps_pmts(),
               "testing that a DDCI PAT TSID change keeps the running PMTs")
     TEST_FUNC(test_ddci_pmt_not_sent_to_dvbapi(),
