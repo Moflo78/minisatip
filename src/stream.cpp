@@ -876,6 +876,11 @@ int flush_stream(streams *sid, struct iovec *iov, int iiov, int64_t ctime) {
         rv = sockets_writev(sid->rsock_id, iov, iiov);
     }
 
+    // Diagnostics for client stutter: a running stream that sent nothing.
+    if (rv > 0 && sid->start_streaming && sid->wtime > 0 &&
+        ctime - sid->wtime > DATA_GAP_LOG_MS)
+        LOG("stream sid %d: nothing sent for %jd ms", sid->sid,
+            (intmax_t)(ctime - sid->wtime));
     if (rv > 0 && sid->start_streaming == 0) {
         sid->start_streaming = 1;
         LOG("Start streaming for stream sid %d, len %d to handle %d => "
@@ -1219,8 +1224,13 @@ int process_dmx(sockets *s) {
     int64_t ms_ago = s->rtime - ad->rtime;
     ad->rtime = s->rtime;
     ad->rlen = rlen;
-    if (rlen > 0)
+    if (rlen > 0) {
+        int64_t last = std::max(ad->tune_time, ad->data_time.load());
+        if (last > 0 && s->rtime - last > DATA_GAP_LOG_MS)
+            LOG("AD %d: no data for %jd ms", ad->id,
+                (intmax_t)(s->rtime - last));
         ad->data_time = s->rtime;
+    }
     stime = getTickUs();
     if (ad->type != ADAPTER_CI)
         bw_dmx += rlen;
