@@ -1590,10 +1590,11 @@ static void ddci_push_loop(int id, int fe) {
             else
                 d->push_cv.wait_for(
                     lock, std::chrono::milliseconds(DDCI_PUSH_TICK_MS), [&] {
+                        // Tokens without data must wait the tick, else
+                        // an armed, empty ring spins a core until disarm.
                         return d->push_stop.load() ||
-                               (armed && (tokens >= DVB_FRAME ||
-                                          (wire_off != 0 &&
-                                           fifo_used(f) > 0))) ||
+                               (armed && fifo_used(f) > 0 &&
+                                (tokens >= DVB_FRAME || wire_off != 0)) ||
                                (!armed && fifo_used(f) >= DDCI_PUSH_RESERVE);
                     });
             if (d->push_stop.load())
