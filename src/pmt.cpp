@@ -20,6 +20,9 @@
 
 #include "pmt.h"
 #include "adapter.h"
+#ifndef DISABLE_DDCI
+#include "ddci.h"
+#endif
 #include "dvb.h"
 #include "dvbapi.h"
 #include "minisatip.h"
@@ -2333,6 +2336,12 @@ int process_pat(int filter, unsigned char *b, int len, void *opaque) {
     if (ad->pat_processed && ad->transponder_id == tid &&
         ad->pat_ver == ver) // pat already processed
         LOG_AND_RETURN(0, "PAT AD %d: tsid %d version %d", ad->id, tid, ver);
+
+#ifndef DISABLE_DDCI
+    if (ad->type == ADAPTER_CI && !ddci_is_generated_pat(ad->id, tid, ver))
+        LOG_AND_RETURN(0, "PAT AD %d: dropping tsid %d version %d, not the "
+                          "generated PAT", ad->id, tid, ver);
+#endif
 
     memset(seen_pmts, 0, sizeof(seen_pmts));
 
