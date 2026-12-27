@@ -53,6 +53,7 @@ typedef struct struct_opts {
     int use_ipv4_only;
     int use_demux_device;
     int demux_offset;
+    int udp_pacing; // spread RTP/UDP bursts to clients
     float strength_multiplier, snr_multiplier;
     char enigma;
     char enigma_ddci;
