@@ -2292,6 +2292,27 @@ void cat_filter_users(int aid, int delta) {
         ad->cat_users += delta;
 }
 
+// A PAT that comes back (e.g. alternating versions) reuses the sid's PMT
+// filter; a fresh one each time leaks until the filter pool runs out.
+static int reuse_pmt_filter(int aid, int pid, int sid, SPMT *pmt) {
+    std::lock_guard<SMutex> lock(filters_mutex);
+    for (SFilter *f : filters) {
+        if (f->adapter != aid || f->pid != pid ||
+            f->callback != (filter_function)process_pmt ||
+            f->mask[1] != 0xFF || f->mask[2] != 0xFF ||
+            f->filter[1] != (sid >> 8) || f->filter[2] != (sid & 0xFF))
+            continue;
+        SPMT *owner = (SPMT *)f->opaque;
+        if (pmt)
+            f->opaque = pmt;
+        else if (owner && !owner->enabled)
+            f->opaque = NULL; // process_pmt() creates the PMT again
+        LOG("PAT AD %d: sid %d reuses PMT filter %d", aid, sid, f->id);
+        return f->id;
+    }
+    return -1;
+}
+
 int process_pat(int filter, unsigned char *b, int len, void *opaque) {
     if (len < 12 || b[0] != 0 || !(b[5] & 1))
         return 0;
@@ -2376,7 +2397,13 @@ int process_pat(int filter, unsigned char *b, int len, void *opaque) {
                 pmt_add_active_pmt(ad, pmt_id);
             }
             SPMT *pmt = get_pmt(pmt_id);
-            if (!pmt || (pmt->filter == -1)) {
+            int kept = -1;
+            if (!pmt || pmt->filter == -1)
+                kept = reuse_pmt_filter(ad->id, pid, sid, pmt);
+            if (kept >= 0) {
+                if (pmt)
+                    pmt->filter = kept;
+            } else if (!pmt || (pmt->filter == -1)) {
                 memset(new_filter, 0, sizeof(new_filter));
                 memset(new_mask, 0, sizeof(new_mask));
                 new_filter[1] = b[i];
