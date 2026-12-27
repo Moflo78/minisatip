@@ -255,6 +255,12 @@ void adapter_set_dvr(adapter *ad) {
     set_socket_buffer(ad->sock, (unsigned char *)ad->buf, ad->lbuf);
     if (ad->adapter_timeout > 0)
         sockets_timeout(ad->sock, ad->adapter_timeout);
+#ifndef DISABLE_DDCI
+    // Diagnostics: the GB CAM return arrives in bursts; check whether
+    // the data sits unreported between them.
+    if (ddci_is_loopback(ad->id))
+        sockets_force_read(ad->sock, 20);
+#endif
     if (opts.th_priority > 0)
         set_thread_prio(opts.th_priority);
 }
