@@ -41,6 +41,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -3487,6 +3488,52 @@ int test_ddci_push_stop_sheds_stall() {
     return 0;
 }
 
+static int64_t cpu_used_us() {
+    struct rusage ru = {};
+    getrusage(RUSAGE_SELF, &ru);
+    return static_cast<int64_t>(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) *
+               1000000 +
+           static_cast<int64_t>(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec);
+}
+
+int test_ddci_push_idle_armed_sleeps() {
+    ddci_device_t d = {};
+    adapter ad2 = {};
+    d.id = 2;
+    d.enabled = 1;
+    d.loopback = 1;
+    create_fifo(&d.push_backlog, DDCI_PUSH_BACKLOG_MAX);
+    memset(ddci_devices, 0, sizeof(ddci_devices));
+    ddci_devices[2] = &d;
+    create_adapter(&ad2, 2);
+    int fds[2];
+    ASSERT(pipe(fds) == 0, "pipe as mock dvr");
+    int flags = fcntl(fds[1], F_GETFL, 0);
+    ASSERT(fcntl(fds[1], F_SETFL, flags | O_NONBLOCK) == 0, "nonblock push");
+    ad2.fe = fds[1];
+    ddci_push_start(&d);
+    uint8_t msg[5 * 188];
+    memset(msg, 0x47, sizeof(msg));
+    struct iovec io[1] = {{msg, sizeof(msg)}};
+    ASSERT(ddci_push_queue(&d, nullptr, 0, io, 1) == sizeof(msg), "queued");
+    uint8_t out[sizeof(msg)];
+    ASSERT(bl_read_exact(fds[0], out, sizeof(out)) == sizeof(out), "drained");
+    // Armed with tokens but an empty ring, short of the idle disarm:
+    // the thread must sleep its ticks, not spin a core.
+    int64_t c0 = cpu_used_us();
+    usleep(DDCI_PUSH_IDLE_MS * 600);
+    int64_t spent = cpu_used_us() - c0;
+    ddci_push_stop(&d);
+    ASSERT(spent < DDCI_PUSH_IDLE_MS * 200, "armed idle push does not spin");
+    close(fds[0]);
+    close(fds[1]);
+    ad2.fe = -1;
+    free_fifo(&d.push_backlog);
+    ddci_devices[2] = nullptr;
+    a[2] = nullptr;
+    return 0;
+}
+
 int test_ddci_push_reserve_arm_burst() {
     ddci_device_t d = {};
     adapter ad2 = {};
@@ -4489,6 +4536,8 @@ int main() {
               "testing push EAGAIN retries after a drain");
     TEST_FUNC(test_ddci_push_stop_sheds_stall(),
               "testing push stop sheds a stall");
+    TEST_FUNC(test_ddci_push_idle_armed_sleeps(),
+              "testing armed idle push sleeps");
     TEST_FUNC(test_ddci_push_reserve_arm_burst(),
               "testing push reserve arm with a burst");
     TEST_FUNC(test_ddci_push_stays_frame_aligned(),
