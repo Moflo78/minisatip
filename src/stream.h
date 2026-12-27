@@ -17,6 +17,8 @@
 
 #define DVB_FRAME 188
 #define MAX_UDP_PACKET_SIZE 1316
+// Read or send gap worth a log line: long enough to stall a client.
+#define DATA_GAP_LOG_MS 400
 
 #define STREAM_HTTP 1
 #define STREAM_RTSP_UDP 2

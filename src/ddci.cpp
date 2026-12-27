@@ -1522,6 +1522,7 @@ static void ddci_push_loop(int id, int fe) {
     int64_t tokens = 0, last_ms = getTick(), rate = DDCI_PUSH_RATE_INIT;
     uint64_t seen = 0;
     int64_t rate_at = last_ms, queued_since = -1, empty_since = -1;
+    int64_t blocked_since = -1; // first EAGAIN of a stall, for diagnostics
     // Short-write tail: wire offset inside an 188B packet; the
     // cut packet's remainder stays in the ring itself.
     size_t wire_off = 0;
@@ -1673,7 +1674,15 @@ static void ddci_push_loop(int id, int fe) {
         }
         ssize_t w = writev(fe, iov.data(), static_cast<int>(iovcnt));
         if (w > 0) {
-            d->last_push_write.store(getTick(), std::memory_order_relaxed);
+            int64_t wrote = getTick();
+            d->last_push_write.store(wrote, std::memory_order_relaxed);
+            if (blocked_since >= 0 && wrote - blocked_since > DATA_GAP_LOG_MS) {
+                std::lock_guard<std::mutex> lock(d->push_mutex);
+                LOG("DDCI %d: CAM input blocked for %jd ms, %zu bytes queued",
+                    d->id, (intmax_t)(wrote - blocked_since),
+                    (size_t)fifo_used(f));
+            }
+            blocked_since = -1;
             // Deduct what left the fd: EAGAIN/EINTR/short writes keep
             // their tokens instead of pacing below the measured rate.
             tokens -= w;
@@ -1689,6 +1698,8 @@ static void ddci_push_loop(int id, int fe) {
             // quantum finishes it before any fresh packet starts.
             wire_off = (wire_off + static_cast<size_t>(w)) % DVB_FRAME;
         } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (blocked_since < 0)
+                blocked_since = getTick();
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         } else if (w < 0 && errno == EINTR) {
             continue;
