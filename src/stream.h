@@ -5,8 +5,10 @@
 #include "socketworks.h"
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <sys/socket.h>
+#include <vector>
 
 // MAX_STREAMS, DDCI_SID should fit in adapter->sid
 #define MAX_STREAMS 256
@@ -19,6 +21,11 @@
 #define MAX_UDP_PACKET_SIZE 1316
 // Read or send gap worth a log line: long enough to stall a client.
 #define DATA_GAP_LOG_MS 400
+// UDP pacing: a burst leaves over about PACE_SPREAD_MS, at most
+// PACE_BURST_MAX over the rate at once; past PACE_QUEUE_MAX it flushes.
+#define PACE_SPREAD_MS 200
+#define PACE_BURST_MAX (32 * 1024)
+#define PACE_QUEUE_MAX (4 * 1024 * 1024)
 
 #define STREAM_HTTP 1
 #define STREAM_RTSP_UDP 2
@@ -60,6 +67,11 @@ typedef struct struct_streams {
     char useragent[40];
     // Pending RTSP error body ("Out-of-Range: ..."/"No-More: ...").
     std::string rtsp_error;
+    // UDP pacing: whole RTP datagrams queued to spread bursts out.
+    std::deque<std::vector<uint8_t>> pace_q;
+    size_t pace_queued{0};
+    int64_t pace_tokens{0}, pace_at{0}, pace_in{0}, pace_rate{0};
+    int64_t pace_rate_at{0};
 } streams;
 
 #ifdef DISABLE_SRT
@@ -84,6 +96,8 @@ int start_play(streams *sid, sockets *s);
 int decode_transport(sockets *s, std::string_view arg, char *default_rtp,
                      int start_rtp);
 int streams_add();
+// Drops the UDP pacing queue and state.
+void pace_reset(streams *sid);
 int streams_full();
 int read_dmx(sockets *s);
 int stream_timeout(sockets *s);

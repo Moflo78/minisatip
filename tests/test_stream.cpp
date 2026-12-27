@@ -16,7 +16,9 @@
 #include "stream.h"
 #include "utils.h"
 #include "utils/testing.h"
+#include "utils/ticks.h"
 
+#include <arpa/inet.h>
 #include <linux/dvb/frontend.h>
 #include <string.h>
 #include <sys/uio.h>
@@ -350,6 +352,99 @@ int test_flush_stream_srt_accounts_bw() {
     return 0;
 }
 
+#endif
+
+int flush_stream(streams *sid, struct iovec *iov, int iiov, int64_t ctime);
+
+static int pace_count_datagrams(int fd, int expect_len, int *first_mark) {
+    uint8_t buf[2048];
+    int n = 0;
+    ssize_t r;
+    while ((r = recv(fd, buf, sizeof(buf), MSG_DONTWAIT)) > 0) {
+        if (r != expect_len)
+            return -1;
+        if (first_mark && *first_mark >= 0) {
+            if (buf[12] != (uint8_t)(*first_mark & 0xFF))
+                return -2; // out of order
+            (*first_mark)++;
+        }
+        n++;
+    }
+    return n;
+}
+
+// A burst of RTP datagrams to a UDP client is spread over several drains,
+// kept whole and in order; --no-udp-pacing sends it at once.
+int test_flush_stream_udp_pacing() {
+    setup_test_env();
+    // Loopback UDP like a real client: drops on overflow, never blocks.
+    int sp[2];
+    sp[1] = socket(AF_INET, SOCK_DGRAM, 0);
+    sp[0] = socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT(sp[0] >= 0 && sp[1] >= 0, "udp sockets");
+    int rcv = 1 << 20;
+    setsockopt(sp[1], SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+    struct sockaddr_in la = {};
+    la.sin_family = AF_INET;
+    la.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT(bind(sp[1], (struct sockaddr *)&la, sizeof(la)) == 0, "bind");
+    socklen_t lalen = sizeof(la);
+    getsockname(sp[1], (struct sockaddr *)&la, &lalen);
+    ASSERT(connect(sp[0], (struct sockaddr *)&la, sizeof(la)) == 0,
+           "connect");
+    int rs = sockets_add(sp[0], NULL, -1, TYPE_UDP, NULL, NULL, NULL);
+    ASSERT(rs >= 0, "sockets_add");
+    int s_id = streams_add();
+    ASSERT(s_id >= 0, "streams_add failed");
+    streams *sid = get_sid(s_id);
+    sid->type = STREAM_RTSP_UDP;
+    sid->rsock_id = rs;
+
+    static const int NDG = 60; // ~80 KB, a CAM return burst in small
+    static uint8_t hdr[NDG][12];
+    static uint8_t ts[NDG][7 * DVB_FRAME];
+    struct iovec iov[2 * NDG];
+    for (int i = 0; i < NDG; i++) {
+        memset(hdr[i], 0x80, sizeof(hdr[i]));
+        memset(ts[i], 0x47, sizeof(ts[i]));
+        ts[i][0] = (uint8_t)i; // order mark, lands at datagram byte 12
+        iov[2 * i] = {hdr[i], sizeof(hdr[i])};
+        iov[2 * i + 1] = {ts[i], sizeof(ts[i])};
+    }
+    const int dlen = 12 + 7 * DVB_FRAME;
+
+    opts.udp_pacing = 1;
+    int rv = flush_stream(sid, iov, 2 * NDG, getTick());
+    ASSERT(rv == NDG * dlen, "pacing reports the queued bytes");
+    int mark = 0;
+    int got = pace_count_datagrams(sp[1], dlen, &mark);
+    ASSERT(got >= 0 && got < NDG, "burst not sent at once");
+    int drains = 0;
+    int64_t t0 = getTick();
+    while (got < NDG && getTick() - t0 < 3000) {
+        usleep(20000);
+        flush_stream(sid, iov, 0, getTick());
+        int r = pace_count_datagrams(sp[1], dlen, &mark);
+        ASSERT(r >= 0, "datagram kept whole and in order");
+        got += r;
+        drains++;
+    }
+    ASSERT(got == NDG, "every datagram arrives");
+    ASSERT(drains >= 3, "burst spread over several drains");
+    ASSERT(sid->pace_q.empty() && sid->pace_queued == 0, "queue drained");
+
+    opts.udp_pacing = 0;
+    rv = flush_stream(sid, iov, 2 * NDG, getTick());
+    ASSERT(rv == NDG * dlen, "unpaced writes the burst");
+    mark = 0;
+    ASSERT(pace_count_datagrams(sp[1], dlen, &mark) == NDG,
+           "unpaced sends the burst at once");
+    opts.udp_pacing = 1;
+    close(sp[1]);
+    return 0;
+}
+
+#ifndef DISABLE_SRT
 // Re-PLAY with the same SRT transport must reuse the attached socket
 // once the first PLAY has consumed the pending entry.
 static int srt_test_free_udp_port() {
@@ -1154,6 +1249,8 @@ int main() {
               "test decode_transport does not deadlock on a port change");
     TEST_FUNC(test_decode_transport_uses_rtsp_local_ip(),
               "test decode_transport sources RTP from the RTSP address");
+    TEST_FUNC(test_flush_stream_udp_pacing(),
+              "test RTP/UDP bursts are paced to the client");
 #ifndef DISABLE_SRT
     TEST_FUNC(test_flush_stream_srt_accounts_bw(),
               "test SRT flush_stream updates bw counters");

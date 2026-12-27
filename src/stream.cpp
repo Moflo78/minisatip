@@ -354,6 +354,7 @@ int close_stream(int i) {
         if (!sid->enabled)
             return 0;
         sid->enabled = 0;
+        pace_reset(sid);
         ad = sid->adapter;
         rsock_id = sid->rsock_id;
         type = sid->type;
@@ -666,6 +667,7 @@ int streams_add() {
     ss->timeout = opts.timeout_sec;
     ss->seq = 0;
     ss->wtime = ss->rtcp_wtime = ss->rtime = getTick();
+    pace_reset(ss);
     ss->enabled = 1;
 
     return i;
@@ -827,6 +829,73 @@ int send_rtcp(int s_id, int64_t ctime) {
     return rv;
 }
 
+void pace_reset(streams *sid) {
+    sid->pace_q.clear();
+    sid->pace_queued = 0;
+    sid->pace_tokens = sid->pace_at = sid->pace_in = 0;
+    sid->pace_rate = sid->pace_rate_at = 0;
+}
+
+// Sends queued datagrams the token bucket allows: the stream rate plus a
+// share of the backlog, so a CAM burst leaves over ~PACE_SPREAD_MS.
+static void pace_drain(streams *sid) {
+    int64_t now = getTick();
+    if (!sid->pace_at)
+        sid->pace_at = sid->pace_rate_at = now;
+    int64_t dt = now - sid->pace_at;
+    sid->pace_at = now;
+    if (now - sid->pace_rate_at >= 500) {
+        sid->pace_rate = sid->pace_in * 1000 / (now - sid->pace_rate_at);
+        sid->pace_in = 0;
+        sid->pace_rate_at = now;
+    }
+    int64_t queued = static_cast<int64_t>(sid->pace_queued);
+    sid->pace_tokens += dt * sid->pace_rate * 5 / 4 / 1000 +
+                        dt * queued / PACE_SPREAD_MS;
+    // The cap grows with the rate, so a high bitrate is never throttled.
+    int64_t cap = PACE_BURST_MAX + dt * sid->pace_rate * 2 / 1000;
+    if (sid->pace_tokens > cap)
+        sid->pace_tokens = cap;
+    // A backlog past the cap goes out at once rather than growing.
+    bool flush_all = queued > PACE_QUEUE_MAX;
+    if (flush_all)
+        LOG("stream sid %d: pacing backlog %jd bytes, flushing", sid->sid,
+            (intmax_t)queued);
+    while (!sid->pace_q.empty()) {
+        std::vector<uint8_t> &d = sid->pace_q.front();
+        int64_t len = static_cast<int64_t>(d.size());
+        if (!flush_all && sid->pace_tokens < len)
+            break;
+        sockets_write(sid->rsock_id, d.data(), d.size());
+        sid->pace_tokens -= len;
+        sid->pace_queued -= d.size();
+        sid->pace_q.pop_front();
+    }
+    if (sid->pace_tokens < 0)
+        sid->pace_tokens = 0;
+}
+
+// Splits iov into RTP datagrams like writev_udp() (a header iov shorter
+// than a TS packet starts one) and queues them; returns the bytes queued.
+static int pace_enqueue(streams *sid, struct iovec *iov, int iiov) {
+    size_t total = 0;
+    bool started = false;
+    for (int i = 0; i < iiov; i++) {
+        if (iov[i].iov_len == 0)
+            continue;
+        if (iov[i].iov_len < DVB_FRAME || !started)
+            sid->pace_q.emplace_back();
+        started = true;
+        std::vector<uint8_t> &d = sid->pace_q.back();
+        const uint8_t *b = static_cast<const uint8_t *>(iov[i].iov_base);
+        d.insert(d.end(), b, b + iov[i].iov_len);
+        total += iov[i].iov_len;
+    }
+    sid->pace_queued += total;
+    sid->pace_in += static_cast<int64_t>(total);
+    return static_cast<int>(total);
+}
+
 int flush_stream(streams *sid, struct iovec *iov, int iiov, int64_t ctime) {
     int rv = 0;
     char ra[50];
@@ -864,7 +933,10 @@ int flush_stream(streams *sid, struct iovec *iov, int iiov, int64_t ctime) {
         }
     } else
 #endif
-    {
+        if (sid->type == STREAM_RTSP_UDP && opts.udp_pacing) {
+        rv = pace_enqueue(sid, iov, iiov);
+        pace_drain(sid);
+    } else {
         rv = sockets_writev(sid->rsock_id, iov, iiov);
     }
 
@@ -1424,6 +1496,8 @@ int stream_timeout(sockets *s) {
 
     if (sid->type != STREAM_HTTP && sid->type != STREAM_RTSP_SRT) {
         rttime = sid->rtcp_wtime, rtime = sid->wtime;
+        if (!sid->pace_q.empty()) // adapter reads stopped: drain here
+            pace_drain(sid);
 
         if (sid->do_play && ctime - rtime > 1000) {
             LOG("no data sent for more than 1s sid: %d for %s:%d", sid->sid,
