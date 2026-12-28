@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
+#include <chrono>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
@@ -36,7 +37,9 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <mutex>
 #include <ranges>
+#include <set>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,6 +49,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -883,6 +887,66 @@ static void pace_drain(streams *sid) {
         sid->pace_tokens = 0;
 }
 
+// Pacer thread: drains queued streams every PACE_TICK_MS, so a burst
+// spreads out even when the adapter reads it in one large block.
+static std::mutex pace_mutex; // leaf lock, taken under sid->mutex
+static std::set<int> pace_ids;
+static std::atomic<bool> pace_run{false};
+static std::atomic<int> pace_threads{0};
+
+static void pace_loop() {
+    std::vector<int> ids;
+    int64_t busy_at = getTick();
+    while (pace_run.load()) {
+        {
+            std::lock_guard<std::mutex> lock(pace_mutex);
+            // Idle for a second: exit; pace_watch() restarts it.
+            if (pace_ids.empty() && getTick() - busy_at > 1000) {
+                pace_run.store(false);
+                break;
+            }
+            if (!pace_ids.empty())
+                busy_at = getTick();
+            ids.assign(pace_ids.begin(), pace_ids.end());
+        }
+        for (int id : ids) {
+            streams *sid = get_sid_nw(id);
+            if (!sid) {
+                std::lock_guard<std::mutex> lock(pace_mutex);
+                pace_ids.erase(id);
+                continue;
+            }
+            std::lock_guard<SMutex> slock(sid->mutex);
+            if (sid->enabled && !sid->pace_q.empty())
+                pace_drain(sid);
+            // Under the stream lock, so a new enqueue cannot slip between.
+            if (!sid->enabled || sid->pace_q.empty()) {
+                std::lock_guard<std::mutex> lock(pace_mutex);
+                pace_ids.erase(id);
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(PACE_TICK_MS));
+    }
+    pace_threads--;
+}
+
+static void pace_watch(int id) {
+    std::lock_guard<std::mutex> lock(pace_mutex);
+    pace_ids.insert(id);
+    if (!pace_run.exchange(true)) {
+        pace_threads++;
+        std::thread(pace_loop).detach();
+    }
+}
+
+void pace_thread_stop() {
+    pace_run.store(false);
+    while (pace_threads.load() > 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::lock_guard<std::mutex> lock(pace_mutex);
+    pace_ids.clear();
+}
+
 // Splits iov into RTP datagrams like writev_udp() (a header iov shorter
 // than a TS packet starts one) and queues them; returns the bytes queued.
 static int pace_enqueue(streams *sid, struct iovec *iov, int iiov) {
@@ -901,6 +965,8 @@ static int pace_enqueue(streams *sid, struct iovec *iov, int iiov) {
     }
     sid->pace_queued += total;
     sid->pace_in += static_cast<int64_t>(total);
+    if (total)
+        pace_watch(sid->sid);
     return static_cast<int>(total);
 }
 
