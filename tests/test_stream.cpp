@@ -19,10 +19,13 @@
 
 #include <arpa/inet.h>
 #include <linux/dvb/frontend.h>
+#include <poll.h>
 #include <string.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <future>
@@ -448,6 +451,86 @@ int test_flush_stream_udp_pacing() {
     // tears the pool down.
     pace_thread_stop();
     close(sp[1]);
+    return 0;
+}
+
+// --udp-pace-delay: a source that bursts every 300 ms (like the GB CAM
+// return) reaches the client late by the lead, then without the gaps.
+int test_flush_stream_udp_pace_delay() {
+    setup_test_env();
+    int rx = socket(AF_INET, SOCK_DGRAM, 0);
+    int tx = socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT(rx >= 0 && tx >= 0, "udp sockets");
+    int rcv = 1 << 20;
+    setsockopt(rx, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+    struct sockaddr_in la = {};
+    la.sin_family = AF_INET;
+    la.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT(bind(rx, (struct sockaddr *)&la, sizeof(la)) == 0, "bind");
+    socklen_t lalen = sizeof(la);
+    getsockname(rx, (struct sockaddr *)&la, &lalen);
+    ASSERT(connect(tx, (struct sockaddr *)&la, sizeof(la)) == 0, "connect");
+    int rs = sockets_add(tx, NULL, -1, TYPE_UDP, NULL, NULL, NULL);
+    ASSERT(rs >= 0, "sockets_add");
+    int s_id = streams_add();
+    ASSERT(s_id >= 0, "streams_add failed");
+    streams *sid = get_sid(s_id);
+    sid->type = STREAM_RTSP_UDP;
+    sid->rsock_id = rs;
+
+    static constexpr int PER_BURST = 20, BURSTS = 8, GAP_MS = 300;
+    static constexpr int LEAD_MS = 500;
+    static uint8_t hdr[PER_BURST][12];
+    static uint8_t ts[PER_BURST][7 * DVB_FRAME];
+    std::array<iovec, 2 * PER_BURST> iov{};
+    const int dlen = 12 + 7 * DVB_FRAME;
+    int seq = 0;
+    auto burst = [&]() {
+        for (int i = 0; i < PER_BURST; i++) {
+            memset(hdr[i], 0x80, sizeof(hdr[i]));
+            memset(ts[i], 0x47, sizeof(ts[i]));
+            ts[i][0] = static_cast<uint8_t>(seq++); // order mark
+            iov[static_cast<size_t>(2 * i)] = {hdr[i], sizeof(hdr[i])};
+            iov[static_cast<size_t>(2 * i + 1)] = {ts[i], sizeof(ts[i])};
+        }
+        std::lock_guard<SMutex> lock(sid->mutex);
+        flush_stream(sid, iov.data(), 2 * PER_BURST, getTick());
+    };
+
+    opts.udp_pacing = 1;
+    opts.udp_pace_delay = LEAD_MS;
+    int64_t t0 = getTick(), next = t0, first = -1, last = -1, max_gap = 0;
+    int got = 0, bursts = 0, mark = 0;
+    uint8_t buf[2048];
+    while (getTick() - t0 < BURSTS * GAP_MS + 3 * LEAD_MS) {
+        if (bursts < BURSTS && getTick() >= next) {
+            burst();
+            bursts++;
+            next += GAP_MS;
+        }
+        struct pollfd pfd = {rx, POLLIN, 0};
+        if (poll(&pfd, 1, 2) <= 0)
+            continue;
+        ssize_t r;
+        while ((r = recv(rx, buf, sizeof(buf), MSG_DONTWAIT)) > 0) {
+            ASSERT(r == dlen, "datagram kept whole");
+            ASSERT(buf[12] == static_cast<uint8_t>(mark++), "datagram order");
+            int64_t now = getTick();
+            if (first < 0)
+                first = now;
+            // Gaps count only while the source still sends.
+            else if (bursts < BURSTS)
+                max_gap = std::max(max_gap, now - last);
+            last = now;
+            got++;
+        }
+    }
+    opts.udp_pace_delay = 0;
+    pace_thread_stop();
+    close(rx);
+    ASSERT(got == PER_BURST * BURSTS, "every datagram arrives");
+    ASSERT(first - t0 >= LEAD_MS - 50, "the lead is held back");
+    ASSERT(max_gap < GAP_MS / 2, "source gaps are filled, not passed on");
     return 0;
 }
 
@@ -1256,6 +1339,8 @@ int main() {
               "test decode_transport sources RTP from the RTSP address");
     TEST_FUNC(test_flush_stream_udp_pacing(),
               "test RTP/UDP bursts are paced to the client");
+    TEST_FUNC(test_flush_stream_udp_pace_delay(),
+              "test --udp-pace-delay fills bursty source gaps");
 #ifndef DISABLE_SRT
     TEST_FUNC(test_flush_stream_srt_accounts_bw(),
               "test SRT flush_stream updates bw counters");
