@@ -20,11 +20,12 @@
 #define MAX_UDP_PACKET_SIZE 1316
 // Read or send gap worth a log line: long enough to stall a client.
 #define DATA_GAP_LOG_MS 400
-// UDP pacing: a burst leaves over about PACE_SPREAD_MS, at most
-// PACE_BURST_MAX over the rate at once; past PACE_QUEUE_MAX it flushes.
+#define DATA_GAP_CI_LOG_MS 1500
+// UDP pacing: a burst leaves over ~PACE_SPREAD_MS, a few datagrams a tick
+// (rate + PACE_BURST_MAX); a backlog past PACE_QUEUE_MAX goes at once.
 #define PACE_SPREAD_MS 200
-#define PACE_BURST_MAX (16 * 1024)
-#define PACE_TICK_MS 2
+#define PACE_BURST_MAX (4 * 1024)
+#define PACE_TICK_MS 1
 #define PACE_QUEUE_MAX (4 * 1024 * 1024)
 
 #define STREAM_HTTP 1

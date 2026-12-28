@@ -1364,7 +1364,10 @@ int process_dmx(sockets *s) {
     ad->rlen = rlen;
     if (rlen > 0) {
         int64_t last = std::max(ad->tune_time, ad->data_time.load());
-        if (last > 0 && s->rtime - last > DATA_GAP_LOG_MS)
+        // The CAM return comes in bursts ~0.5-1.1 s apart: log real stalls.
+        int64_t gap_ms =
+            ad->type == ADAPTER_CI ? DATA_GAP_CI_LOG_MS : DATA_GAP_LOG_MS;
+        if (last > 0 && s->rtime - last > gap_ms)
             LOG("AD %d: no data for %jd ms", ad->id,
                 (intmax_t)(s->rtime - last));
         ad->data_time = s->rtime;
