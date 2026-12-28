@@ -630,8 +630,6 @@ int sockets_add(int sock, USockAddr *sa, int sid, int type, socket_action a,
     ss->buf = NULL;
     ss->lbuf = 0;
     ss->timeout_ms = 0;
-    ss->force_read_ms = ss->forced_hits = 0;
-    ss->forced_bytes = ss->forced_at = ss->forced_log_at = 0;
     ss->sock_err = 0;
     ss->overflow = 0;
     ss->iteration = 0;
@@ -806,7 +804,6 @@ void *select_and_execute(void *arg) {
         // One snapshot per iteration: fill, poll, and dispatch
         // share it so growth mid-loop cannot misalign them.
         size_t n = std::min(sockets_pool.size(), sockets_pool.capacity());
-        int poll_ms = select_timeout;
         for (size_t index = 0; index < n; ++index) {
             sockets *ps = sockets_pool[index];
             pollfd &p = pf[index];
@@ -820,8 +817,6 @@ void *select_and_execute(void *arg) {
                 p.revents = 0;
                 ps->last_poll = c_time;
                 es++;
-                if (ps->force_read_ms > 0)
-                    poll_ms = std::min(poll_ms, ps->force_read_ms);
             } else {
                 p.fd = -1;
                 p.events = p.revents = 0;
@@ -836,27 +831,16 @@ void *select_and_execute(void *arg) {
 
         // Poll, retrying if we get interrupted with EINTR
         do {
-            rv = poll(pf, n, poll_ms);
+            rv = poll(pf, n, select_timeout);
         } while (rv < 0 && errno == EINTR);
 
         if (rv < 0) {
             LOG("select_and_execute: select() error %d: %s", errno,
                 strerror(errno));
             continue;
-        } else {
+        } else if (rv > 0) {
             for (size_t index = 0; index < n; ++index) {
                 pollfd &p = pf[index];
-                // Diagnostics: read a quiet force_read socket without
-                // POLLIN, to catch data the driver did not report.
-                bool forced = false;
-                if (p.fd >= 0 && !p.revents) {
-                    sockets *fs = sockets_pool[index];
-                    if (fs && fs->enabled && fs->force_read_ms > 0 &&
-                        getTick() - fs->forced_at >= fs->force_read_ms) {
-                        p.revents = POLLIN;
-                        forced = true;
-                    }
-                }
                 if ((p.fd >= 0) && p.revents) {
                     sockets *ss = sockets_pool[index];
                     if (!ss)
@@ -938,26 +922,6 @@ void *select_and_execute(void *arg) {
                         err = 0;
                         if (!read_ok)
                             err = errno;
-                        if (ss->force_read_ms > 0) {
-                            int64_t now = getTick();
-                            ss->forced_at = now;
-                            if (forced && !read_ok)
-                                continue; // nothing waiting, stay quiet
-                            if (forced) {
-                                ss->forced_hits++;
-                                ss->forced_bytes += rlen;
-                            }
-                            if (ss->forced_hits &&
-                                now - ss->forced_log_at >= 1000) {
-                                LOG("sock %d (sid %d): %d reads found %jd "
-                                    "bytes without POLLIN",
-                                    ss->id, ss->sid, ss->forced_hits,
-                                    (intmax_t)ss->forced_bytes);
-                                ss->forced_hits = 0;
-                                ss->forced_bytes = 0;
-                                ss->forced_log_at = now;
-                            }
-                        }
 
                         if (opts.log & LOG_SOCKET) {
                             int64_t now = getTick();
@@ -1118,12 +1082,6 @@ void sockets_timeout(int i, int t) {
     if (ss) {
         ss->timeout_ms = t;
     }
-}
-
-void sockets_force_read(int i, int ms) {
-    sockets *ss = get_sockets(i);
-    if (ss)
-        ss->force_read_ms = ms;
 }
 
 void set_sockets_rtime(int i, int r) {

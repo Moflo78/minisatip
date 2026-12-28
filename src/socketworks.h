@@ -55,11 +55,6 @@ typedef struct struct_sockets {
     // handles
     std::atomic<int> master;
     bool close_unix_socket; // flag to control if unix socket should be closed
-    // Diagnostics: read without POLLIN after force_read_ms of quiet.
-    int force_read_ms{0};
-    int forced_hits{0};
-    int64_t forced_bytes{0};
-    int64_t forced_at{0}, forced_log_at{0};
     struct_sockets() = default;
     ~struct_sockets();
     struct_sockets(const struct_sockets &) = delete;
@@ -114,8 +109,6 @@ int sockets_del_for_sid(int sid);
 bool socket_frame_ready(sockets *s, int capacity, FrameType type);
 void set_socket_buffer(int sid, unsigned char *buf, int len);
 void sockets_timeout(int i, int t);
-// Diagnostics: also read socket i after ms of quiet, POLLIN or not.
-void sockets_force_read(int i, int ms);
 void set_sockets_rtime(int i, int r);
 void sockets_setread(int i, void *r);
 void sockets_setclose(int i, void *r);
