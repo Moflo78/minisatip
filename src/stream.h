@@ -24,7 +24,8 @@
 // UDP pacing: a burst leaves over about PACE_SPREAD_MS, at most
 // PACE_BURST_MAX over the rate at once; past PACE_QUEUE_MAX it flushes.
 #define PACE_SPREAD_MS 200
-#define PACE_BURST_MAX (32 * 1024)
+#define PACE_BURST_MAX (16 * 1024)
+#define PACE_TICK_MS 2
 #define PACE_QUEUE_MAX (4 * 1024 * 1024)
 
 #define STREAM_HTTP 1
@@ -98,6 +99,8 @@ int decode_transport(sockets *s, std::string_view arg, char *default_rtp,
 int streams_add();
 // Drops the UDP pacing queue and state.
 void pace_reset(streams *sid);
+// Stops the pacer thread (tests; it restarts on the next queued burst).
+void pace_thread_stop();
 int streams_full();
 int read_dmx(sockets *s);
 int stream_timeout(sockets *s);

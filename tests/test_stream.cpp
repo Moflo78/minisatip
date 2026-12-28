@@ -413,33 +413,44 @@ int test_flush_stream_udp_pacing() {
     }
     const int dlen = 12 + 7 * DVB_FRAME;
 
+    // flush_stream() runs under the stream lock, like the adapter thread.
+    auto locked_flush = [&](int n) {
+        std::lock_guard<SMutex> lock(sid->mutex);
+        return flush_stream(sid, iov, n, getTick());
+    };
     opts.udp_pacing = 1;
-    int rv = flush_stream(sid, iov, 2 * NDG, getTick());
+    int rv = locked_flush(2 * NDG);
     ASSERT(rv == NDG * dlen, "pacing reports the queued bytes");
     int mark = 0;
     int got = pace_count_datagrams(sp[1], dlen, &mark);
     ASSERT(got >= 0 && got < NDG, "burst not sent at once");
+    // No further reads: the pacer thread alone must spread the burst.
     int drains = 0;
     int64_t t0 = getTick();
     while (got < NDG && getTick() - t0 < 3000) {
         usleep(20000);
-        flush_stream(sid, iov, 0, getTick());
         int r = pace_count_datagrams(sp[1], dlen, &mark);
         ASSERT(r >= 0, "datagram kept whole and in order");
         got += r;
         drains++;
     }
     ASSERT(got == NDG, "every datagram arrives");
-    ASSERT(drains >= 3, "burst spread over several drains");
-    ASSERT(sid->pace_q.empty() && sid->pace_queued == 0, "queue drained");
+    ASSERT(getTick() - t0 >= 60, "burst spread out over time");
+    ASSERT(drains >= 3, "burst spread over several polls");
+    {
+        std::lock_guard<SMutex> lock(sid->mutex);
+        ASSERT(sid->pace_q.empty() && sid->pace_queued == 0, "queue drained");
+    }
 
     opts.udp_pacing = 0;
-    rv = flush_stream(sid, iov, 2 * NDG, getTick());
+    rv = locked_flush(2 * NDG);
     ASSERT(rv == NDG * dlen, "unpaced writes the burst");
     mark = 0;
     ASSERT(pace_count_datagrams(sp[1], dlen, &mark) == NDG,
            "unpaced sends the burst at once");
-    opts.udp_pacing = 1;
+    // The pacer thread walks streams_pool: stop it before the next test
+    // tears the pool down.
+    pace_thread_stop();
     close(sp[1]);
     return 0;
 }
