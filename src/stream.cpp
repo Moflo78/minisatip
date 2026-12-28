@@ -328,8 +328,10 @@ int start_play(streams *sid, sockets *s) {
         sid->start_streaming = 0;
 
     ad = get_adapter(sid->adapter);
-    if (ad && ad->do_tune)
+    if (ad && ad->do_tune) {
         s->flush_enqued_data = 1;
+        pace_reset(sid); // new channel: drop the old lead, prime again
+    }
 
     return tune(sid->adapter, s->sid);
 }
@@ -838,6 +840,27 @@ void pace_reset(streams *sid) {
     sid->pace_queued = 0;
     sid->pace_tokens = sid->pace_at = sid->pace_in = 0;
     sid->pace_rate = sid->pace_rate_at = 0;
+    sid->pace_first_at = sid->pace_rate_avg = 0;
+    sid->pace_primed = false;
+}
+
+// --udp-pace-delay: send at the averaged stream rate, nudged so the queue
+// holds about the delay; returns the bytes per second to send.
+static int64_t pace_delay_rate(streams *sid, int64_t now, int64_t queued) {
+    int64_t delay = opts.udp_pace_delay;
+    if (!sid->pace_primed) {
+        if (!sid->pace_first_at || now - sid->pace_first_at < delay)
+            return 0;
+        // Lead complete: what arrived meanwhile seeds the rate.
+        sid->pace_primed = true;
+        sid->pace_rate_avg = queued * 1000 / std::max<int64_t>(delay, 1);
+    }
+    int64_t rate = std::max<int64_t>(sid->pace_rate_avg, 1);
+    int64_t target = rate * delay / 1000;
+    // A queue off target by its own size changes the rate by a quarter.
+    int64_t eff =
+        rate + rate * (queued - target) / std::max<int64_t>(4 * target, 1);
+    return std::clamp(eff, rate / 2, rate * 2);
 }
 
 // Sends queued datagrams the token bucket allows: the stream rate plus a
@@ -852,16 +875,25 @@ static void pace_drain(streams *sid) {
         sid->pace_rate = sid->pace_in * 1000 / (now - sid->pace_rate_at);
         sid->pace_in = 0;
         sid->pace_rate_at = now;
+        if (sid->pace_primed)
+            sid->pace_rate_avg += (sid->pace_rate - sid->pace_rate_avg) /
+                                  PACE_RATE_AVG_N;
     }
     int64_t queued = static_cast<int64_t>(sid->pace_queued);
-    sid->pace_tokens += dt * sid->pace_rate * 5 / 4 / 1000 +
-                        dt * queued / PACE_SPREAD_MS;
-    // The cap grows with the rate, so a high bitrate is never throttled.
-    int64_t cap = PACE_BURST_MAX + dt * sid->pace_rate * 2 / 1000;
+    int64_t rate = sid->pace_rate;
+    if (opts.udp_pace_delay > 0) {
+        rate = pace_delay_rate(sid, now, queued);
+        sid->pace_tokens += dt * rate / 1000;
+    } else
+        sid->pace_tokens += dt * rate * 5 / 4 / 1000 +
+                            dt * queued / PACE_SPREAD_MS;
+    // The cap follows the rate (never throttled), but not an idle gap's dt.
+    int64_t cap = PACE_BURST_MAX + std::min<int64_t>(dt, 20) * rate * 2 / 1000;
     if (sid->pace_tokens > cap)
         sid->pace_tokens = cap;
-    // A backlog past the cap goes out at once rather than growing.
-    bool flush_all = queued > PACE_QUEUE_MAX;
+    // A backlog past the cap (plus the delay's lead) goes out at once.
+    int64_t lead = std::max(rate, sid->pace_rate) * opts.udp_pace_delay / 1000;
+    bool flush_all = queued > PACE_QUEUE_MAX + 2 * lead;
     if (flush_all)
         LOG("stream sid %d: pacing backlog %jd bytes, flushing", sid->sid,
             (intmax_t)queued);
@@ -957,6 +989,8 @@ static int pace_enqueue(streams *sid, struct iovec *iov, int iiov) {
     }
     sid->pace_queued += total;
     sid->pace_in += static_cast<int64_t>(total);
+    if (total && !sid->pace_first_at)
+        sid->pace_first_at = getTick();
     if (total)
         pace_watch(sid->sid);
     return static_cast<int>(total);

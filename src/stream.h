@@ -28,6 +28,9 @@
 #define PACE_BURST_MAX (4 * 1024)
 #define PACE_TICK_MS 1
 #define PACE_QUEUE_MAX (4 * 1024 * 1024)
+// --udp-pace-delay: upper bound, and the window the send rate averages over
+constexpr int PACE_DELAY_MAX_MS = 5000;
+constexpr int PACE_RATE_AVG_N = 8; // 500 ms windows in the moving average
 
 #define STREAM_HTTP 1
 #define STREAM_RTSP_UDP 2
@@ -74,6 +77,9 @@ typedef struct struct_streams {
     size_t pace_queued{0};
     int64_t pace_tokens{0}, pace_at{0}, pace_in{0}, pace_rate{0};
     int64_t pace_rate_at{0};
+    // --udp-pace-delay: hold back until first_at + delay, then send at rate_avg
+    int64_t pace_first_at{0}, pace_rate_avg{0};
+    bool pace_primed{false};
 } streams;
 
 #ifdef DISABLE_SRT
