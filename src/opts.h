@@ -54,6 +54,7 @@ typedef struct struct_opts {
     int use_demux_device;
     int demux_offset;
     int udp_pacing; // spread RTP/UDP bursts to clients
+    int udp_pace_delay; // ms of lead held back, then sent at the stream rate
     float strength_multiplier, snr_multiplier;
     char enigma;
     char enigma_ddci;

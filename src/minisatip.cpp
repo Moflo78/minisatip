@@ -32,6 +32,7 @@
 #include "utils/ticks.h"
 #include "utils/uuid.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -142,6 +143,7 @@ int rtsp, http, si, si1, ssdp1;
 #define ENIGMA_DDCI_OPT (LONG_OPT_ONLY_START + 7)
 #define DEMUX_OFFSET_OPT (LONG_OPT_ONLY_START + 8)
 #define NO_UDP_PACING_OPT (LONG_OPT_ONLY_START + 9)
+#define UDP_PACE_DELAY_OPT (LONG_OPT_ONLY_START + 10)
 
 static const struct option long_options[] = {
     {"adapters", required_argument, NULL, ADAPTERS_OPT},
@@ -160,6 +162,7 @@ static const struct option long_options[] = {
     {"demux-dev", required_argument, NULL, DEMUXDEV_OPT},
     {"demux-offset", required_argument, NULL, DEMUX_OFFSET_OPT},
     {"no-udp-pacing", no_argument, NULL, NO_UDP_PACING_OPT},
+    {"udp-pace-delay", required_argument, NULL, UDP_PACE_DELAY_OPT},
     {"disable-dvb", no_argument, NULL, DISABLEDVB_OPT},
     {"disable-ssdp", no_argument, NULL, DISABLESSDP_OPT},
     {"diseqc", required_argument, NULL, DISEQC_OPT},
@@ -549,6 +552,8 @@ Help\n\
 	* Useful on Enigma2/FBC boxes to avoid demux collisions with Enigma2 (eg: --demux-offset 7 maps frontend1 to demux8/ca8)\n\
 	* Does not apply to DDCI loopback devices\n\
 * --no-udp-pacing: send RTP/UDP bursts to clients at once, unpaced\n\
+* --udp-pace-delay MS: hold MS ms of each RTP/UDP stream back, then send it at\n\
+	its own rate; evens out bursty sources such as a CAM (default: 0 = off)\n\
 * -V --bind address: address for listening (RTSP + SSDP) \n\
 * -U --bind-http address: address for listening (HTTP, defaults to --bind)\n\
 * -J --bind-dev device: device name for binding (all services)\n\
@@ -705,6 +710,7 @@ void set_options(int argc, char *argv[]) {
     opts.use_demux_device = USE_DVR;
     opts.demux_offset = 0;
     opts.udp_pacing = 1;
+    opts.udp_pace_delay = 0;
     if (opts.enigma) {
         opts.use_demux_device = USE_PES_FILTERS_AND_DEMUX;
         opts.emulate_pids_all = 1;
@@ -1118,6 +1124,11 @@ void set_options(int argc, char *argv[]) {
 
         case NO_UDP_PACING_OPT:
             opts.udp_pacing = 0;
+            break;
+
+        case UDP_PACE_DELAY_OPT:
+            opts.udp_pace_delay =
+                std::clamp(atoi(optarg), 0, PACE_DELAY_MAX_MS);
             break;
 
         case ABSOLUTE_SRC:
