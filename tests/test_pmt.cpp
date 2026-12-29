@@ -3244,6 +3244,64 @@ int test_send_cw_skips_in_use_slot() {
     return 0;
 }
 
+// Unverified pick after a parity change: the unused CW wins over the one
+// from the previous cycle, even when send_cw() aged it as a possible fake.
+int test_update_cw_prefers_unused_cw() {
+    int i;
+    pmts.clear();
+    for (i = 0; i < MAX_CW; i++)
+        if (cws[i])
+            cws[i]->enabled = 0;
+
+    adapter ad = {};
+    a[0] = &ad;
+    ad.enabled = 1;
+    ad.id = 0;
+    init_algo();
+
+    int id = pmt_add(0, 100, 48);
+    ASSERT(id >= 0, "could not create the PMT");
+    SPMT *pmt = get_pmt(id);
+    pmt->parity = 0;
+    uint8_t cw_old[8] = {0x10, 0x22, 0x34, 0x66, 0x88, 0x9A, 0xAC, 0xC6};
+    uint8_t cw_new[8] = {0x01, 0x02, 0x03, 0x06, 0x05, 0x06, 0x07, 0x12};
+    ASSERT_EQUAL(send_cw(id, CA_ALGO_DVBCSA, 0, cw_old, nullptr, 25, nullptr),
+                 0, "send_cw should store the old CW");
+    ASSERT_EQUAL(send_cw(id, CA_ALGO_DVBCSA, 0, cw_new, nullptr, 25, nullptr),
+                 0, "send_cw should store the new CW");
+    SCW *old_cw = nullptr, *new_cw = nullptr;
+    for (i = 0; i < MAX_CW; i++)
+        if (cws[i] && cws[i]->enabled && cws[i]->pmt == id)
+            (cws[i]->cw[0] == cw_old[0] ? old_cw : new_cw) = cws[i];
+    ASSERT(old_cw && new_cw, "both CWs should be stored");
+    int64_t now = getTick();
+    old_cw->set_time = now - 20000; // used one cycle ago
+    new_cw->time = old_cw->time - 1000;
+    pmt->parity_at = now - 5;
+
+    std::array<uint8_t, DVB_FRAME> pkt{};
+    pkt[0] = 0x47;
+    pkt[3] = 0x90; // scrambled, no payload unit start
+    std::array<SPMT_batch, 1> batch{{{.data = pkt.data(), .len = DVB_FRAME}}};
+    pmt->batch = batch.data();
+    pmt->blen = 1;
+    pmt->update_cw = 1;
+    update_cw(pmt);
+    ASSERT(pmt->cw.load() == new_cw, "unused CW should be picked");
+    ASSERT_EQUAL(pmt->update_cw, 1, "unverified pick keeps searching");
+    update_cw(pmt);
+    ASSERT(pmt->cw.load() == new_cw, "repeated search should keep the CW");
+
+    pmt->batch = nullptr;
+    pmt->blen = 0;
+    for (i = 0; i < MAX_CW; i++)
+        if (cws[i])
+            cws[i]->enabled = 0;
+    pmts.destroy_all();
+    a[0] = nullptr;
+    return 0;
+}
+
 // pids=all expands every known PMT pid with the requestor sid, so the
 // subscribed-PMT rule still decrypts as before under claims arbitration.
 int test_pids_all_expands_pmt_pids() {
@@ -4780,6 +4838,8 @@ int main() {
     TEST_FUNC(test_held_pids_without_client_stop_pmt(),
               "testing stop when pids are held without a client")
     TEST_FUNC(test_cw_keyed_by_pmt(), "testing direct CW to PMT mapping")
+    TEST_FUNC(test_update_cw_prefers_unused_cw(),
+              "testing unverified CW pick after a parity change")
     TEST_FUNC(test_send_cw_skips_in_use_slot(),
               "testing send_cw skips the in-use CW slot")
     TEST_FUNC(test_pids_all_expands_pmt_pids(),
