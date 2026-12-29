@@ -219,6 +219,37 @@ int test_capmt_uses_empty_slots_first() {
     return 0;
 }
 
+// A new PMT takes the CAPMT empty for the longest time: the CAM may still
+// be releasing the program of a CAPMT freed a moment ago.
+int test_capmt_reuses_longest_free_slot() {
+    ca_device_t dev;
+    memset(&dev, 0, sizeof(dev));
+    memset(dev.capmt, -1, sizeof(dev.capmt));
+    dev.enabled = 1;
+    dev.max_ca_pmt = 4;
+
+    int p[5];
+    for (int i = 0; i < 5; i++)
+        p[i] = pmt_add(0, 1200 + i, 1200 + i);
+
+    ASSERT(add_pmt_to_capmt(&dev, get_pmt(p[0]), 0) == dev.capmt, "first");
+    ASSERT(add_pmt_to_capmt(&dev, get_pmt(p[1]), 0) == dev.capmt + 1,
+           "second");
+    remove_pmt_from_device(&dev, get_pmt(p[0]));
+    ASSERT(add_pmt_to_capmt(&dev, get_pmt(p[2]), 0) == dev.capmt + 2,
+           "a never used CAPMT should win over the one just freed");
+    ASSERT(add_pmt_to_capmt(&dev, get_pmt(p[3]), 0) == dev.capmt + 3,
+           "the last never used CAPMT should be next");
+
+    remove_pmt_from_device(&dev, get_pmt(p[2]));
+    usleep(2000);
+    remove_pmt_from_device(&dev, get_pmt(p[1]));
+    ASSERT(add_pmt_to_capmt(&dev, get_pmt(p[4]), 0) == dev.capmt,
+           "the CAPMT freed first should be reused first");
+    ASSERT(dev.capmt[0].pmt_id == p[4], "PMT 4 should be in the first CAPMT");
+    return 0;
+}
+
 int test_create_capmt_single_clear() {
     int pmt_id = pmt_add(0, 0x100, 0x101);
     SPMT *pmt = get_pmt(pmt_id);
@@ -3262,6 +3293,8 @@ int main() {
     memset(d.capmt, -1, sizeof(d.capmt));
     TEST_FUNC(test_capmt_uses_empty_slots_first(),
               "testing that a new PMT uses an empty CAPMT when there is one");
+    TEST_FUNC(test_capmt_reuses_longest_free_slot(),
+              "testing that a new PMT takes the longest free CAPMT");
     TEST_FUNC(test_capmt_packs_three_pmts(),
               "testing that ** packs 3 PMTs in every CAPMT");
     TEST_FUNC(test_capmt_single_star_packs_two(),

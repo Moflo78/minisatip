@@ -151,6 +151,7 @@ typedef struct ca_pmt {
     // so its leave does not change what the CAM sees.
     uint8_t sent_es[MAX_PMT_PER_CAPMT][CAPMT_KEPT_ES_MAX];
     int sent_es_len[MAX_PMT_PER_CAPMT]; // <= 0: nothing kept
+    int64_t freed_at; // tick the CAPMT last became empty, 0: never used
 } SCAPMT;
 
 extern char *listmgmt_str[];
