@@ -152,6 +152,7 @@ typedef struct struct_pmt {
     // Set on the adapter thread, read from send_cw() on dvbapi/ca threads.
     std::atomic<int8_t> parity, update_cw;
     int64_t last_update_cw;
+    int64_t parity_at = 0; // last parity change, adapter thread
     // For CA watchdogs: last batch decrypted with a verified CW and last
     // scrambled packet. Owned by the adapter thread.
     int64_t last_decrypt_ok, last_scrambled_pkt;
