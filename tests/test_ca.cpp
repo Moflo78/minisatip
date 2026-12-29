@@ -250,8 +250,8 @@ int test_capmt_reuses_longest_free_slot() {
     return 0;
 }
 
-// A program leaving and coming straight back (client re-sets its pids)
-// keeps its CAPMT, so the CAM sees the same program number again.
+// A returning program gets the CAPMT it left, at once or later, so the
+// CAM never holds its streams under two program numbers.
 int test_capmt_rejoin_takes_own_slot() {
     ca_device_t dev;
     memset(&dev, 0, sizeof(dev));
@@ -268,11 +268,13 @@ int test_capmt_rejoin_takes_own_slot() {
     ASSERT(add_pmt_to_capmt(&dev, get_pmt(p1), 0) == dev.capmt + 1,
            "another program should take a longer free CAPMT");
 
-    dev.capmt[0].freed_at = getTick() - CAPMT_REJOIN_MS - 1;
-    dev.capmt[2].freed_at = getTick() - 1;
-    dev.capmt[3].freed_at = getTick() - 1;
+    // Back after 10 s, with never used CAPMTs free for longer
+    dev.capmt[0].freed_at = getTick() - 10000;
+    ASSERT(!PMT_ID_IS_VALID(dev.capmt[2].pmt_id) &&
+               dev.capmt[2].freed_at < dev.capmt[0].freed_at,
+           "CAPMT 2 should be free for longer");
     ASSERT(add_pmt_to_capmt(&dev, get_pmt(p0), 0) == dev.capmt,
-           "after the rejoin window the longest free CAPMT wins");
+           "a program back later should still get its own CAPMT");
     return 0;
 }
 
