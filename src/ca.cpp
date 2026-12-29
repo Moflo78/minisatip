@@ -1099,8 +1099,20 @@ SCAPMT *add_pmt_to_capmt(ca_device_t *d, SPMT *pmt, int multiple,
     // Prefer an empty CAPMT: packing next to a running PMT rewrites its
     // CAPMT with a new version and the CAM restarts that channel.
     // Take the one empty longest: the CAM may still be leaving a fresh one.
+    // A program back within CAPMT_REJOIN_MS gets its own CAPMT again.
     if (!res) {
+        int64_t now = getTick();
         for (ca_pos = 0; ca_pos < d->max_ca_pmt; ca_pos++) {
+            SCAPMT *c = d->capmt + ca_pos;
+            if (capmt_pmt_count(c) == 0 && c->freed_sid == pmt->sid &&
+                c->freed_pid == pmt->pid &&
+                now - c->freed_at < CAPMT_REJOIN_MS) {
+                res = c;
+                break;
+            }
+        }
+        bool own = res != nullptr;
+        for (ca_pos = 0; !own && ca_pos < d->max_ca_pmt; ca_pos++) {
             SCAPMT *c = d->capmt + ca_pos;
             if (capmt_pmt_count(c) == 0 &&
                 (!res || c->freed_at < res->freed_at))
@@ -1405,6 +1417,8 @@ void remove_pmt_from_device(ca_device_t *d, SPMT *pmt) {
             c->capmt_hash = 0;
             c->capmt_hash_valid = 0;
             c->freed_at = getTick();
+            c->freed_sid = pmt->sid;
+            c->freed_pid = pmt->pid;
             capmt_forget_sent(c);
         }
     }
