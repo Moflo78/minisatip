@@ -135,8 +135,6 @@ static inline void ca_clear_mmi_messages() {}
 
 // Programs one CAPMT can carry: the first one plus packed partners
 #define MAX_PMT_PER_CAPMT 3
-// A program back this soon after leaving gets its own CAPMT again
-constexpr int64_t CAPMT_REJOIN_MS = 3000;
 // Largest stream loop of one program kept for a lazy leave
 #define CAPMT_KEPT_ES_MAX 1024
 
