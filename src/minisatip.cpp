@@ -1961,6 +1961,9 @@ int main(int argc, char *argv[]) {
     }
     if (opts.daemon)
         becomeDaemon();
+    // Session ids come from random(): unseeded, a client still holding an
+    // id from before a restart could tear down another client's stream.
+    srandom(static_cast<unsigned>(time(nullptr) ^ (getpid() << 16)));
     LOG("Running mode: %s", opts.daemon ? "background" : "foreground");
     if (opts.slog)
         openlog(app_name,
