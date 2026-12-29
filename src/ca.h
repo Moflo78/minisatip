@@ -135,6 +135,8 @@ static inline void ca_clear_mmi_messages() {}
 
 // Programs one CAPMT can carry: the first one plus packed partners
 #define MAX_PMT_PER_CAPMT 3
+// A program back this soon after leaving gets its own CAPMT again
+constexpr int64_t CAPMT_REJOIN_MS = 3000;
 // Largest stream loop of one program kept for a lazy leave
 #define CAPMT_KEPT_ES_MAX 1024
 
@@ -152,6 +154,7 @@ typedef struct ca_pmt {
     uint8_t sent_es[MAX_PMT_PER_CAPMT][CAPMT_KEPT_ES_MAX];
     int sent_es_len[MAX_PMT_PER_CAPMT]; // <= 0: nothing kept
     int64_t freed_at; // tick the CAPMT last became empty, 0: never used
+    int freed_sid, freed_pid; // program it carried last, to give it back
 } SCAPMT;
 
 extern char *listmgmt_str[];

@@ -251,6 +251,32 @@ int test_capmt_reuses_longest_free_slot() {
     return 0;
 }
 
+// A program leaving and coming straight back (client re-sets its pids)
+// keeps its CAPMT, so the CAM sees the same program number again.
+int test_capmt_rejoin_takes_own_slot() {
+    ca_device_t dev;
+    memset(&dev, 0, sizeof(dev));
+    memset(dev.capmt, -1, sizeof(dev.capmt));
+    dev.enabled = 1;
+    dev.max_ca_pmt = 4;
+
+    int p0 = pmt_add(0, 1300, 1300), p1 = pmt_add(0, 1301, 1301);
+    ASSERT(add_pmt_to_capmt(&dev, get_pmt(p0), 0) == dev.capmt, "first");
+    remove_pmt_from_device(&dev, get_pmt(p0));
+    ASSERT(add_pmt_to_capmt(&dev, get_pmt(p0), 0) == dev.capmt,
+           "a program back at once should get its own CAPMT");
+    remove_pmt_from_device(&dev, get_pmt(p0));
+    ASSERT(add_pmt_to_capmt(&dev, get_pmt(p1), 0) == dev.capmt + 1,
+           "another program should take a longer free CAPMT");
+
+    dev.capmt[0].freed_at = getTick() - CAPMT_REJOIN_MS - 1;
+    dev.capmt[2].freed_at = getTick() - 1;
+    dev.capmt[3].freed_at = getTick() - 1;
+    ASSERT(add_pmt_to_capmt(&dev, get_pmt(p0), 0) == dev.capmt,
+           "after the rejoin window the longest free CAPMT wins");
+    return 0;
+}
+
 int test_create_capmt_single_clear() {
     int pmt_id = pmt_add(0, 0x100, 0x101);
     SPMT *pmt = get_pmt(pmt_id);
@@ -3291,6 +3317,8 @@ int main() {
               "testing that a new PMT uses an empty CAPMT when there is one");
     TEST_FUNC(test_capmt_reuses_longest_free_slot(),
               "testing that a new PMT takes the longest free CAPMT");
+    TEST_FUNC(test_capmt_rejoin_takes_own_slot(),
+              "testing that a returning PMT gets its own CAPMT back");
     TEST_FUNC(test_capmt_packs_three_pmts(),
               "testing that ** packs 3 PMTs in every CAPMT");
     TEST_FUNC(test_capmt_single_star_packs_two(),
