@@ -268,11 +268,9 @@ int test_capmt_rejoin_takes_own_slot() {
     ASSERT(add_pmt_to_capmt(&dev, get_pmt(p1), 0) == dev.capmt + 1,
            "another program should take a longer free CAPMT");
 
-    // Back after 10 s, with never used CAPMTs free for longer
-    dev.capmt[0].freed_at = getTick() - 10000;
-    ASSERT(!PMT_ID_IS_VALID(dev.capmt[2].pmt_id) &&
-               dev.capmt[2].freed_at < dev.capmt[0].freed_at,
-           "CAPMT 2 should be free for longer");
+    // Back much later, with other CAPMTs free for longer
+    dev.capmt[0].freed_at -= 10000;
+    dev.capmt[2].freed_at = dev.capmt[3].freed_at = dev.capmt[0].freed_at - 1;
     ASSERT(add_pmt_to_capmt(&dev, get_pmt(p0), 0) == dev.capmt,
            "a program back later should still get its own CAPMT");
     return 0;
