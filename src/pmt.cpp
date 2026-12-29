@@ -912,6 +912,10 @@ void dump_cws() {
         }
 }
 
+static bool cw_fresh(const SCW *c, const SPMT *pmt) {
+    return c->set_time == 0 || c->set_time >= pmt->parity_at;
+}
+
 void update_cw(SPMT *pmt) {
     SCW *cw = NULL, *old_cw = pmt->cw.load();
     char buf[300];
@@ -961,8 +965,12 @@ void update_cw(SPMT *pmt) {
                 continue;
             }
 
-            // newest CW
-            if (cw->time < cws[i]->time)
+            // A CW used before this parity period belongs to the previous
+            // cycle: prefer an unused one, even if aged as "fake", then newest
+            bool fresh = cw_fresh(cws[i], pmt), cur_fresh = cw_fresh(cw, pmt);
+            if (fresh != cur_fresh)
+                change = fresh;
+            else if (cw->time < cws[i]->time)
                 change = 1;
 
             if (change) {
@@ -1233,6 +1241,7 @@ int pmt_decrypt_stream(adapter *ad) {
 
                 log_cw_margin(pmt, cp, now);
                 pmt->parity = cp;
+                pmt->parity_at = now;
                 disable_cw(pmt->id);
             }
             if (!pmt->batch) {
@@ -1873,6 +1882,7 @@ int pmt_add(int aid, int sid, int pmt_pid) {
     pmt->update_cw = 1;
     pmt->blen = 0;
     pmt->last_update_cw = 0;
+    pmt->parity_at = 0;
     pmt->last_decrypt_ok = pmt->last_scrambled_pkt = 0;
     pmt->undecrypted_since = 0;
     pmt->undecrypted_pkts = 0;
